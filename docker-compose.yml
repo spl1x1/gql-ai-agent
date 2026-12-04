@@ -1,0 +1,19 @@
+services:
+  ai_agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: shared-ai-agent:latest
+    container_name: shared-ai-agent
+    ports:
+      - "${AGENT_PORT:-7932}:7932"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      WORKSPACE_DIR: /workspace
+    volumes:
+      - "${WORKSPACE_HOST_DIR:-.}:/workspace:ro"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

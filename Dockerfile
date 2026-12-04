@@ -1,0 +1,31 @@
+ARG PYTHON_VERSION=3.12
+ARG PYTHON_VARIANT=slim-bookworm
+FROM python:${PYTHON_VERSION}-${PYTHON_VARIANT}
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/app \
+    WORKSPACE_DIR=/workspace
+
+WORKDIR /app
+
+COPY requirements.txt ./
+RUN python -m pip install --upgrade pip \
+    && python -m pip install --no-cache-dir -r requirements.txt
+
+COPY main.py context.py instructions.md ./
+COPY toolsets ./toolsets
+
+RUN mkdir -p /workspace /app/.cache \
+    && groupadd --system app \
+    && useradd --system --gid app --home-dir /app --no-create-home --shell /usr/sbin/nologin app \
+    && chown -R app:app /app /workspace
+
+USER app
+
+EXPOSE 7932
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7932/', timeout=3)" || exit 1
+
+CMD ["python", "main.py", "--web", "--host", "0.0.0.0", "--port", "7932", "--workspace", "/workspace"]
