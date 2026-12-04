@@ -1,6 +1,6 @@
 # Sdílený PydanticAI Agent (větev `AIAgent`)
 
-Samostatná větev obsahující **pouze definice a nástroje sdíleného PydanticAI agenta** (bez DB/Service/GQL kódu konkrétního subgrafu). Díky tomu si může agenta snadno naklonovat a spouštět libovolný tým ve skupině nad vlastním repozitářem i GraphQL subgrafem — lokálně i v Docker kontejneru s webovým AI rozhraním.
+Samostatná větev obsahující **pouze definice a nástroje sdíleného PydanticAI agenta** (bez DB/Service/GQL kódu konkrétního subgrafu). Díky tomu si může agenta snadno naklonovat a spouštět libovolný tým ve skupině nad vlastním repozitářem i GraphQL subgrafem — lokálně i v Docker kontejneru (`spl1x/gql-ai-agent`) s webovým AI rozhraním.
 
 ## Struktura
 
@@ -8,7 +8,10 @@ Samostatná větev obsahující **pouze definice a nástroje sdíleného Pydanti
 .
 ├── Dockerfile                    # Kontejner s PydanticAI webovým rozhraním (port 7932)
 ├── docker-compose.yml            # Jednoduché spuštění kontejneru + připojení workspace
+├── DOCKERHUB.md                  # Poznámky a dokumentace proměnných pro Docker Hub
 ├── .dockerignore
+├── .github/workflows/
+│   └── docker-ai-agent.yml       # Automatický build, push na spl1x/gql-ai-agent a sync DOCKERHUB.md
 ├── main.py                       # Vstupní bod (CLI i --web UI)
 ├── context.py                    # AgentContext a GraphQL executor (HTTP / in-process)
 ├── instructions.md               # Systémové instrukce agenta
@@ -96,16 +99,16 @@ WORKSPACE_HOST_DIR=../gql_evolution-personalities-app
 3. Otevři webové AI rozhraní v prohlížeči na **http://localhost:7932** (nebo na portu nastaveném v `AGENT_PORT`, např. `http://localhost:7933`).
 4. Logy zkontroluješ příkazem:
    ```bash
-   docker logs -f shared-ai-agent
+   docker logs -f gql-ai-agent
    ```
 
 ### Ruční build a běh bez Docker Compose
 ```bash
-docker build -t shared-ai-agent:latest .
+docker build -t spl1x/gql-ai-agent:latest .
 docker run --rm -p 7932:7932 \
   --env-file .env \
   -v /cesta/k/repozitaru-tymu:/workspace:ro \
-  shared-ai-agent:latest
+  spl1x/gql-ai-agent:latest
 ```
 
 ---

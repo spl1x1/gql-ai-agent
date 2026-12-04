@@ -3,8 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: shared-ai-agent:latest
-    container_name: shared-ai-agent
+    image: spl1x/gql-ai-agent:latest
+    container_name: gql-ai-agent
     ports:
       - "${AGENT_PORT:-7932}:7932"
     env_file:

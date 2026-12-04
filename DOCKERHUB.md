@@ -1,4 +1,4 @@
-# Shared PydanticAI Agent (Web UI)
+# GQL AI Agent (`spl1x/gql-ai-agent`)
 
 Kontejner se sdíleným **PydanticAI agentem** a vestavěným **webovým AI chat rozhraním** (port `7932`).
 Podporuje napojení na libovolný OpenAI-compatible LLM endpoint (Google Gemini, OpenAI, lokální modely), libovolný GraphQL subgraf (včetně introspekce), read-only prohlížení připojeného repozitáře (`/workspace`) a vzdálený **GitHub MCP server**.
@@ -14,7 +14,7 @@ docker run --rm -p 7932:7932 \
   --env-file .env \
   -v /cesta/k/repozitaru:/workspace:ro \
   --add-host=host.docker.internal:host-gateway \
-  velkayolanda/shared-ai-agent:latest
+  spl1x/gql-ai-agent:latest
 ```
 
 Webové rozhraní poběží na **http://localhost:7932**.
@@ -24,8 +24,8 @@ Webové rozhraní poběží na **http://localhost:7932**.
 ```yaml
 services:
   ai_agent:
-    image: velkayolanda/shared-ai-agent:latest
-    container_name: shared-ai-agent
+    image: spl1x/gql-ai-agent:latest
+    container_name: gql-ai-agent
     ports:
       - "${AGENT_PORT:-7932}:7932"
     env_file:
@@ -102,6 +102,6 @@ WORKSPACE_HOST_DIR=../gql_evolution-personalities-app
   ```bash
   docker run --rm -it --env-file .env \
     -v /cesta/k/repozitaru:/workspace:ro \
-    velkayolanda/shared-ai-agent:latest \
+    spl1x/gql-ai-agent:latest \
     python main.py --workspace /workspace
   ```
