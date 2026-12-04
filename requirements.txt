@@ -1,0 +1,7 @@
+pydantic-ai[mcp]
+pydantic-ai-slim[web]
+aiohttp
+python-dotenv
+uvicorn[standard]
+pytest
+pytest-asyncio

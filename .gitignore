@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*env*.txt
+
+# Editors & OS
+.idea/
+.vscode/
+.DS_Store
+
+# Local tooling
+skills/
