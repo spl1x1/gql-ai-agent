@@ -1,4 +1,5 @@
 .git
+.github
 .gitignore
 .venv
 venv
@@ -16,3 +17,5 @@ htmlcov
 .DS_Store
 skills
 tests
+DOCKERHUB.md
+README.md
