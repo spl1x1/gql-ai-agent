@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Any
 
 from context import AgentContext
 
-if TYPE_CHECKING:
+try:
     from pydantic_ai import RunContext
     from pydantic_ai.toolsets import FunctionToolset
+except ImportError:  # pragma: no cover - allows testing pure helpers without pydantic_ai
+    RunContext = Any  # type: ignore[misc,assignment]
+    FunctionToolset = Any  # type: ignore[misc,assignment]
 
 IGNORED_DIRS = {
     ".git",
@@ -32,8 +35,6 @@ def _resolve_within_workspace(workspace_dir: Path, relative_path: str) -> Path:
 
 def create_repo_toolset() -> FunctionToolset[AgentContext]:
     """Read-only tools for inspecting a project workspace."""
-    from pydantic_ai.toolsets import FunctionToolset
-
     toolset = FunctionToolset[AgentContext]()
 
     @toolset.tool

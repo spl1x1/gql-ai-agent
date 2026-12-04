@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from context import AgentContext
 
-if TYPE_CHECKING:
+try:
     from pydantic_ai import RunContext
     from pydantic_ai.toolsets import FunctionToolset
+except ImportError:  # pragma: no cover - allows testing pure helpers without pydantic_ai
+    RunContext = Any  # type: ignore[misc,assignment]
+    FunctionToolset = Any  # type: ignore[misc,assignment]
 
 
 def _format_gql_response(result: dict[str, Any], field_name: str | None = None) -> str:
@@ -36,8 +39,6 @@ async def _run_gql(
 
 
 def create_gql_toolset() -> FunctionToolset[AgentContext]:
-    from pydantic_ai.toolsets import FunctionToolset
-
     toolset = FunctionToolset[AgentContext]()
 
     @toolset.tool
