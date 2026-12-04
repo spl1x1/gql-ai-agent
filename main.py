@@ -12,6 +12,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 
 from context import AgentContext, create_http_execution_context
 from toolsets import (
+    create_browser_toolset,
     create_github_mcp_toolset,
     create_gql_toolset,
     create_repo_toolset,
@@ -54,6 +55,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--host", default="0.0.0.0", help="Host for --web mode.")
     parser.add_argument("--port", type=int, default=7932, help="Port for --web mode.")
     parser.add_argument(
+        "--workspace-readonly",
+        action="store_true",
+        help="Disable file write/edit/delete tools in workspace.",
+    )
+    parser.add_argument(
+        "--disable-browser",
+        action="store_true",
+        help="Disable headless Playwright browser toolset.",
+    )
+    parser.add_argument(
         "--disable-github-mcp",
         action="store_true",
         help="Disable GitHub MCP server even if GITHUB_TOKEN is configured.",
@@ -82,6 +93,14 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
             load_dotenv(default_env)
 
     workspace_raw = args.workspace or os.getenv("WORKSPACE_DIR") or "."
+    workspace_readonly = args.workspace_readonly or _parse_bool(
+        os.getenv("WORKSPACE_READONLY"),
+        default=False,
+    )
+    enable_browser = (not args.disable_browser) and _parse_bool(
+        os.getenv("ENABLE_BROWSER"),
+        default=True,
+    )
     return {
         "AI_MODEL": os.getenv("AI_MODEL"),
         "AI_BASE_URL": os.getenv("AI_BASE_URL"),
@@ -97,7 +116,9 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         ),
         "GITHUB_MCP_READONLY": _parse_bool(os.getenv("GITHUB_MCP_READONLY"), default=True),
         "WORKSPACE_DIR": Path(workspace_raw).resolve(),
+        "WORKSPACE_READONLY": workspace_readonly,
         "INSTRUCTIONS_FILE": args.instructions,
+        "ENABLE_BROWSER": enable_browser,
         "ENABLE_GQL": not args.disable_gql,
         "ENABLE_GITHUB_MCP": not args.disable_github_mcp,
     }
@@ -119,7 +140,12 @@ def create_agent(config: dict[str, Any]) -> Agent[AgentContext]:
         provider=provider,
     )
 
-    toolsets: list[Any] = [create_repo_toolset()]
+    allow_write = not config["WORKSPACE_READONLY"]
+    toolsets: list[Any] = [create_repo_toolset(allow_write=allow_write)]
+
+    if config["ENABLE_BROWSER"]:
+        toolsets.append(create_browser_toolset(allow_screenshots=allow_write))
+
     if config["ENABLE_GQL"] and config["GQL_ENDPOINT"]:
         toolsets.append(create_gql_toolset())
 
@@ -165,11 +191,13 @@ def main() -> None:
 
     agent = create_agent(config)
     github_mcp_enabled = bool(config["ENABLE_GITHUB_MCP"] and config["GITHUB_TOKEN"])
+    workspace_mode = "read-only" if config["WORKSPACE_READONLY"] else "read-write"
 
     print("Shared PydanticAI Agent")
     print(f"AI model:     {config['AI_MODEL']}")
     print(f"AI endpoint:  {config['AI_BASE_URL']}")
-    print(f"Workspace:    {config['WORKSPACE_DIR']}")
+    print(f"Workspace:    {config['WORKSPACE_DIR']} ({workspace_mode})")
+    print(f"Browser:      {'enabled (Playwright Chromium)' if config['ENABLE_BROWSER'] else 'disabled'}")
     print(f"GQL endpoint: {config['GQL_ENDPOINT'] if executor else 'disabled'}")
     print(f"GitHub MCP:   {'enabled' if github_mcp_enabled else 'disabled (GITHUB_TOKEN not set)'}")
     print()

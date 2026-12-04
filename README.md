@@ -1,12 +1,12 @@
 # Sdílený PydanticAI Agent (větev `AIAgent`)
 
-Samostatná větev obsahující **pouze definice a nástroje sdíleného PydanticAI agenta** (bez DB/Service/GQL kódu konkrétního subgrafu). Díky tomu si může agenta snadno naklonovat a spouštět libovolný tým ve skupině nad vlastním repozitářem i GraphQL subgrafem — lokálně i v Docker kontejneru (`spl1x/gql-ai-agent`) s webovým AI rozhraním.
+Samostatná větev obsahující **pouze definice a nástroje sdíleného PydanticAI agenta** (bez DB/Service/GQL kódu konkrétního subgrafu). Díky tomu si může agenta snadno naklonovat a spouštět libovolný tým ve skupině nad vlastním repozitářem i GraphQL subgrafem — lokálně i v Docker kontejneru (`spl1x/gql-ai-agent`) s webovým AI rozhraním, editací souborů a headless prohlížečem **Playwright Chromium**.
 
 ## Struktura
 
 ```text
 .
-├── Dockerfile                    # Kontejner s PydanticAI webovým rozhraním (port 7932)
+├── Dockerfile                    # Kontejner s PydanticAI Web UI (port 7932) + Playwright Chromium
 ├── docker-compose.yml            # Jednoduché spuštění kontejneru + připojení workspace
 ├── DOCKERHUB.md                  # Poznámky a dokumentace proměnných pro Docker Hub
 ├── .dockerignore
@@ -16,9 +16,10 @@ Samostatná větev obsahující **pouze definice a nástroje sdíleného Pydanti
 ├── context.py                    # AgentContext a GraphQL executor (HTTP / in-process)
 ├── instructions.md               # Systémové instrukce agenta
 ├── toolsets/
+│   ├── repo_toolset.py           # Čtení, vyhledávání, vytváření, editace a mazání souborů ve workspace
+│   ├── browser_toolset.py        # Headless Playwright Chromium (otevření stránky, HTML, kontrola chyb, interakce, screenshot)
 │   ├── gql_toolset.py            # Introspekce, obecné GQL dotazy + gql_personalities dotazy
-│   ├── github_mcp.py             # Napojení na GitHub MCP server (PydanticAI v1 i v2)
-│   └── repo_toolset.py           # Read-only prohlížení a vyhledávání ve zvoleném workspace
+│   └── github_mcp.py             # Napojení na GitHub MCP server (PydanticAI v1 i v2)
 ├── tests/
 │   └── test_agent_toolsets.py    # Unit testy
 ├── requirements.txt              # Závislosti agenta
@@ -55,7 +56,9 @@ cp .env.example .env
 | `GITHUB_MCP_TOOLSETS` | Ne | `repos,issues,pull_requests` | Čárkou oddělený seznam povolených MCP sad nástrojů. |
 | `GITHUB_MCP_READONLY` | Ne | `true` | `true` = bezpečný read-only režim pro GitHub MCP; `false` = povolí i zápisové nástroje. |
 | `WORKSPACE_DIR` | Ne | `.` | Cesta k pracovnímu repozitáři při lokálním běhu bez Dockeru (v Dockeru se vždy mapuje na `/workspace`). |
-| `WORKSPACE_HOST_DIR` | Ne | `.` | Cesta na hostitelském počítači, která se v Dockeru read-only připojí jako `/workspace` (např. `../gql_evolution-personalities-app`). |
+| `WORKSPACE_READONLY` | Ne | `false` | `false` = povoluje agentovi vytvářet, editovat a mazat soubory (a ukládat screenshoty) ve workspace; `true` = jen čtení. |
+| `ENABLE_BROWSER` | Ne | `true` | `true` = aktivní headless Playwright Chromium toolset; `false` = vypnuto. |
+| `WORKSPACE_HOST_DIR` | Ne | `.` | Cesta na hostitelském počítači, která se v Dockeru připojí jako `/workspace` (např. `../gql_evolution-personalities-app`). |
 | `AGENT_PORT` | Ne | `7932` | Port na hostiteli pro webové AI rozhraní. Pokud je `7932` obsazený jiným kontejnerem, změň např. na `7933`. |
 
 ### Příklad `.env` pro Google Gemini + lokální GQL stack v Dockeru
@@ -75,6 +78,8 @@ GITHUB_MCP_TOOLSETS=repos,issues,pull_requests
 GITHUB_MCP_READONLY=true
 
 WORKSPACE_DIR=.
+WORKSPACE_READONLY=false
+ENABLE_BROWSER=true
 AGENT_PORT=7933
 WORKSPACE_HOST_DIR=../gql_evolution-personalities-app
 ```
@@ -92,7 +97,7 @@ WORKSPACE_HOST_DIR=../gql_evolution-personalities-app
 ## Spuštění v Dockeru (AI Web Interface)
 
 1. Připrav soubor `.env` podle sekce výše.
-2. Sestav a spusť kontejner:
+2. Sestav a spusť kontejner (součástí imagu je i předinstalovaný Playwright Chromium):
    ```bash
    docker compose up -d --build
    ```
@@ -105,9 +110,9 @@ WORKSPACE_HOST_DIR=../gql_evolution-personalities-app
 ### Ruční build a běh bez Docker Compose
 ```bash
 docker build -t spl1x/gql-ai-agent:latest .
-docker run --rm -p 7932:7932 \
+docker run --rm --shm-size=1g -p 7932:7932 \
   --env-file .env \
-  -v /cesta/k/repozitaru-tymu:/workspace:ro \
+  -v /cesta/k/repozitaru-tymu:/workspace \
   spl1x/gql-ai-agent:latest
 ```
 
@@ -119,6 +124,7 @@ docker run --rm -p 7932:7932 \
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+playwright install chromium
 cp .env.example .env
 ```
 
@@ -134,6 +140,8 @@ python main.py --env-file .env --workspace /cesta/k/repozitaru-tymu --web
 
 ### Volitelné přepínače
 - `--instructions cesta/k/instrukcim.md` – vlastní soubor se systémovým promptem
+- `--workspace-readonly` – zakáže editaci, vytváření a mazání souborů (i ukládání screenshotů)
+- `--disable-browser` – vypne headless Playwright prohlížeč
 - `--disable-github-mcp` – vypne GitHub MCP i když je v `.env` nastaven `GITHUB_TOKEN`
 - `--disable-gql` – vypne GraphQL toolset (pokud neběží žádný GQL server)
 - `--host` / `--port` – adresa a port pro `--web` režim

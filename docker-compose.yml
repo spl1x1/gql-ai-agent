@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile
     image: spl1x/gql-ai-agent:latest
     container_name: gql-ai-agent
+    shm_size: "1gb"
     ports:
       - "${AGENT_PORT:-7932}:7932"
     env_file:
@@ -13,7 +14,7 @@ services:
     environment:
       WORKSPACE_DIR: /workspace
     volumes:
-      - "${WORKSPACE_HOST_DIR:-.}:/workspace:ro"
+      - "${WORKSPACE_HOST_DIR:-.}:/workspace"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

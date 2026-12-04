@@ -1,7 +1,7 @@
 # GQL AI Agent (`spl1x/gql-ai-agent`)
 
 Kontejner se sdíleným **PydanticAI agentem** a vestavěným **webovým AI chat rozhraním** (port `7932`).
-Podporuje napojení na libovolný OpenAI-compatible LLM endpoint (Google Gemini, OpenAI, lokální modely), libovolný GraphQL subgraf (včetně introspekce), read-only prohlížení připojeného repozitáře (`/workspace`) a vzdálený **GitHub MCP server**.
+Podporuje napojení na libovolný OpenAI-compatible LLM endpoint (Google Gemini, OpenAI, lokální modely), libovolný GraphQL subgraf (včetně introspekce), čtení i editaci souborů připojeného repozitáře (`/workspace`), headless prohlížeč **Playwright Chromium** a vzdálený **GitHub MCP server**.
 
 ---
 
@@ -10,9 +10,9 @@ Podporuje napojení na libovolný OpenAI-compatible LLM endpoint (Google Gemini,
 ### 1. `docker run`
 
 ```bash
-docker run --rm -p 7932:7932 \
+docker run --rm --shm-size=1g -p 7932:7932 \
   --env-file .env \
-  -v /cesta/k/repozitaru:/workspace:ro \
+  -v /cesta/k/repozitaru:/workspace \
   --add-host=host.docker.internal:host-gateway \
   spl1x/gql-ai-agent:latest
 ```
@@ -26,6 +26,7 @@ services:
   ai_agent:
     image: spl1x/gql-ai-agent:latest
     container_name: gql-ai-agent
+    shm_size: "1gb"
     ports:
       - "${AGENT_PORT:-7932}:7932"
     env_file:
@@ -33,7 +34,7 @@ services:
     environment:
       WORKSPACE_DIR: /workspace
     volumes:
-      - "${WORKSPACE_HOST_DIR:-.}:/workspace:ro"
+      - "${WORKSPACE_HOST_DIR:-.}:/workspace"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
@@ -62,8 +63,10 @@ docker compose up -d
 | `GITHUB_MCP_URL` | Ne | `https://api.githubcopilot.com/mcp/` | URL vzdáleného GitHub MCP serveru. |
 | `GITHUB_MCP_TOOLSETS` | Ne | `repos,issues,pull_requests` | Čárkou oddělený seznam aktivních GitHub MCP toolsetů. |
 | `GITHUB_MCP_READONLY` | Ne | `true` | `true` = bezpečný read-only režim pro GitHub MCP; `false` = povolí i zápisové operace. |
-| `WORKSPACE_DIR` | Ne | `/workspace` | Cesta uvnitř kontejneru, kterou agent čte přes workspace nástroje. |
-| `WORKSPACE_HOST_DIR` | Ne | `.` | *(Docker Compose)* Složka na hostiteli připojená do `/workspace:ro`. |
+| `WORKSPACE_DIR` | Ne | `/workspace` | Cesta uvnitř kontejneru, kterou agent čte/upravuje přes workspace nástroje. |
+| `WORKSPACE_READONLY` | Ne | `false` | `false` = povoluje editaci, vytváření a mazání souborů (a screenshoty); `true` = režim jen pro čtení. |
+| `ENABLE_BROWSER` | Ne | `true` | `true` = aktivní headless Playwright Chromium toolset; `false` = vypnuto. |
+| `WORKSPACE_HOST_DIR` | Ne | `.` | *(Docker Compose)* Složka na hostiteli připojená do `/workspace`. |
 | `AGENT_PORT` | Ne | `7932` | *(Docker Compose)* Port na hostiteli (změň např. na `7933`, pokud je `7932` obsazený). |
 
 ---
@@ -87,6 +90,10 @@ GITHUB_MCP_URL=https://api.githubcopilot.com/mcp/
 GITHUB_MCP_TOOLSETS=repos,issues,pull_requests
 GITHUB_MCP_READONLY=true
 
+# Workspace a headless browser
+WORKSPACE_READONLY=false
+ENABLE_BROWSER=true
+
 # Docker Compose
 AGENT_PORT=7932
 WORKSPACE_HOST_DIR=../gql_evolution-personalities-app
@@ -97,11 +104,11 @@ WORKSPACE_HOST_DIR=../gql_evolution-personalities-app
 ## Porty, svazky a CLI režim
 
 - **Port:** `7932` (HTTP Web UI + healthcheck na `/`)
-- **Svazek:** `/workspace` (doporučeno připojit jako read-only `:ro`)
+- **Svazek:** `/workspace` (pro editaci souborů připojit read-write; pro čistě read-only režim připoj `:ro` a nastav `WORKSPACE_READONLY=true`)
 - **Spuštění v interaktivním CLI režimu místo Web UI:**
   ```bash
-  docker run --rm -it --env-file .env \
-    -v /cesta/k/repozitaru:/workspace:ro \
+  docker run --rm -it --shm-size=1g --env-file .env \
+    -v /cesta/k/repozitaru:/workspace \
     spl1x/gql-ai-agent:latest \
     python main.py --workspace /workspace
   ```

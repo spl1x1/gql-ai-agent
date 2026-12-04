@@ -1,6 +1,7 @@
 pydantic-ai[mcp]
 pydantic-ai-slim[web]
 aiohttp
+playwright
 python-dotenv
 uvicorn[standard]
 pytest

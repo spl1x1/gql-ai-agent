@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 __all__ = [
+    "create_browser_toolset",
     "create_gql_toolset",
     "create_github_mcp_toolset",
     "create_repo_toolset",
@@ -10,6 +11,10 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
+    if name == "create_browser_toolset":
+        from .browser_toolset import create_browser_toolset
+
+        return create_browser_toolset
     if name == "create_gql_toolset":
         from .gql_toolset import create_gql_toolset
 

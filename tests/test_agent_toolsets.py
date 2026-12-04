@@ -4,13 +4,24 @@ import unittest
 from pathlib import Path
 
 from context import AgentContext, create_execution_context
+from toolsets.browser_toolset import (
+    _parse_actions,
+    _truncate_text,
+    _validate_url,
+    _validate_wait_until,
+)
 from toolsets.github_mcp import (
     DEFAULT_GITHUB_MCP_TOOLSETS,
     build_github_mcp_headers,
     create_github_mcp_toolset,
 )
 from toolsets.gql_toolset import _format_gql_response
-from toolsets.repo_toolset import _resolve_within_workspace
+from toolsets.repo_toolset import (
+    _resolve_within_workspace,
+    delete_file_in_workspace,
+    edit_file_in_workspace,
+    write_file_in_workspace,
+)
 
 
 class TestContextAndGitHubMCP(unittest.TestCase):
@@ -64,6 +75,48 @@ class TestWorkspaceAndGQLToolsets(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _resolve_within_workspace(root, "../outside.txt")
 
+    def test_write_edit_and_delete_workspace_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            created_msg = write_file_in_workspace(root, "nested/sample.txt", "alpha\nbeta\nalpha\n")
+            self.assertIn("Created", created_msg)
+            self.assertEqual((root / "nested/sample.txt").read_text(encoding="utf-8"), "alpha\nbeta\nalpha\n")
+
+            # Duplicate match fails unless replace_all=True
+            with self.assertRaises(ValueError):
+                edit_file_in_workspace(root, "nested/sample.txt", "alpha", "gamma")
+
+            edited_one = edit_file_in_workspace(root, "nested/sample.txt", "beta", "BETA")
+            self.assertIn("replaced 1 occurrence(s)", edited_one)
+
+            edited_all = edit_file_in_workspace(
+                root,
+                "nested/sample.txt",
+                "alpha",
+                "ALPHA",
+                replace_all=True,
+            )
+            self.assertIn("replaced 2 occurrence(s)", edited_all)
+            self.assertEqual(
+                (root / "nested/sample.txt").read_text(encoding="utf-8"),
+                "ALPHA\nBETA\nALPHA\n",
+            )
+
+            deleted_msg = delete_file_in_workspace(root, "nested/sample.txt")
+            self.assertIn("Deleted", deleted_msg)
+            self.assertFalse((root / "nested/sample.txt").exists())
+
+    def test_write_blocks_git_and_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ValueError):
+                write_file_in_workspace(root, ".git/config", "bad")
+            with self.assertRaises(ValueError):
+                write_file_in_workspace(root, "../escape.txt", "bad")
+            with self.assertRaises(ValueError):
+                write_file_in_workspace(root, ".", "bad")
+
     def test_format_gql_response(self) -> None:
         ok = _format_gql_response({"data": {"personalDataPage": [{"id": "1"}]}}, "personalDataPage")
         self.assertIn('"id": "1"', ok)
@@ -78,6 +131,34 @@ class TestWorkspaceAndGQLToolsets(unittest.TestCase):
         ctx = AgentContext()
         self.assertEqual(ctx.subgraph_name, "gql_personalities")
         self.assertTrue(ctx.workspace_dir.is_absolute())
+
+
+class TestBrowserToolsetHelpers(unittest.TestCase):
+    def test_validate_url(self) -> None:
+        self.assertEqual(_validate_url("https://example.com/test"), "https://example.com/test")
+        self.assertEqual(_validate_url(" http://localhost:33008/gql "), "http://localhost:33008/gql")
+        for bad in ("file:///etc/passwd", "javascript:alert(1)", "not-a-url", "ftp://example.com"):
+            with self.assertRaises(ValueError):
+                _validate_url(bad)
+
+    def test_validate_wait_until(self) -> None:
+        self.assertEqual(_validate_wait_until("networkidle"), "networkidle")
+        with self.assertRaises(ValueError):
+            _validate_wait_until("invalid")
+
+    def test_parse_actions(self) -> None:
+        parsed = _parse_actions('[{"action": "click", "selector": "button"}]')
+        self.assertEqual(parsed, [{"action": "click", "selector": "button"}])
+        with self.assertRaises(ValueError):
+            _parse_actions('{"action": "click"}')
+        with self.assertRaises(ValueError):
+            _parse_actions("not-json")
+
+    def test_truncate_text(self) -> None:
+        self.assertEqual(_truncate_text("short", 10), "short")
+        truncated = _truncate_text("abcdefghij", 4)
+        self.assertTrue(truncated.startswith("abcd"))
+        self.assertIn("truncated 6 chars", truncated)
 
 
 if __name__ == "__main__":
