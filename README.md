@@ -22,21 +22,82 @@ Samostatná větev obsahující **pouze definice a nástroje sdíleného Pydanti
 └── .env.example                  # Šablona proměnných prostředí
 ```
 
+---
+
+## Konfigurace `.env`
+
+Před prvním spuštěním zkopíruj šablonu `.env.example` do `.env`:
+
+```bash
+cp .env.example .env
+```
+
+> **Důležité:**
+> - Soubor `.env` obsahuje API klíče a tokeny – **nikdy ho necommituj do Gitu** (je uvedený v `.gitignore`).
+> - Hodnoty piš **bez uvozovek** (např. `GQL_TOKEN=eyJ...`, nikoli `GQL_TOKEN="eyJ..."`), aby je Docker `env_file` předal čistě bez literálních znaků `"`.
+> - Po každé úpravě `.env` u běžícího kontejneru znovu načti konfiguraci příkazem `docker compose up -d --force-recreate`.
+
+### Přehled proměnných v `.env`
+
+| Proměnná | Povinná | Výchozí hodnota | Popis |
+|---|---|---|---|
+| `AI_MODEL` | Ano | `gpt-4o-mini` | Název modelu na zvoleném OpenAI-compatible API (např. `gemini-2.5-flash`, `gpt-4o-mini`). |
+| `AI_BASE_URL` | Ano | `https://api.openai.com/v1` | Base URL OpenAI-compatible endpointu (pro Google Gemini: `https://generativelanguage.googleapis.com/v1beta/openai/`). |
+| `AI_API_KEY` | Ano | – | API klíč k modelu. |
+| `GQL_ENDPOINT` | Ne | `http://localhost:33008/gql` | URL GraphQL endpointu. **V Dockeru** proti serveru běžícímu na hostiteli použij `http://host.docker.internal:33008/gql`. Nech prázdné, pokud nechceš GQL připojovat. |
+| `GQL_TOKEN` | Ne | *(prázdné)* | JWT token pro autorizaci proti GraphQL serveru (**bez** prefixu `Bearer `, ten se doplňuje automaticky). |
+| `SUBGRAPH_NAME` | Ne | `gql_personalities` | Název cílového subgrafu v `AgentContext`. |
+| `GITHUB_TOKEN` | Ne | *(prázdné)* | GitHub Personal Access Token. Při vyplnění se automaticky aktivuje GitHub MCP server; prázdné = MCP vypnuto. |
+| `GITHUB_MCP_URL` | Ne | `https://api.githubcopilot.com/mcp/` | URL vzdáleného GitHub MCP serveru. |
+| `GITHUB_MCP_TOOLSETS` | Ne | `repos,issues,pull_requests` | Čárkou oddělený seznam povolených MCP sad nástrojů. |
+| `GITHUB_MCP_READONLY` | Ne | `true` | `true` = bezpečný read-only režim pro GitHub MCP; `false` = povolí i zápisové nástroje. |
+| `WORKSPACE_DIR` | Ne | `.` | Cesta k pracovnímu repozitáři při lokálním běhu bez Dockeru (v Dockeru se vždy mapuje na `/workspace`). |
+| `WORKSPACE_HOST_DIR` | Ne | `.` | Cesta na hostitelském počítači, která se v Dockeru read-only připojí jako `/workspace` (např. `../gql_evolution-personalities-app`). |
+| `AGENT_PORT` | Ne | `7932` | Port na hostiteli pro webové AI rozhraní. Pokud je `7932` obsazený jiným kontejnerem, změň např. na `7933`. |
+
+### Příklad `.env` pro Google Gemini + lokální GQL stack v Dockeru
+
+```env
+AI_MODEL=gemini-2.5-flash
+AI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
+AI_API_KEY=tvuj-gemini-api-klic
+
+GQL_ENDPOINT=http://host.docker.internal:33008/gql
+GQL_TOKEN=eyJhbGciOiJSUzI1NiIs...
+SUBGRAPH_NAME=gql_personalities
+
+GITHUB_TOKEN=
+GITHUB_MCP_URL=https://api.githubcopilot.com/mcp/
+GITHUB_MCP_TOOLSETS=repos,issues,pull_requests
+GITHUB_MCP_READONLY=true
+
+WORKSPACE_DIR=.
+AGENT_PORT=7933
+WORKSPACE_HOST_DIR=../gql_evolution-personalities-app
+```
+
+### Jak získat `GQL_TOKEN` (JWT)
+
+1. Spusť backendový GraphQL + auth stack (např. ve druhé složce vytvořené přes `git worktree add ../gql_evolution-personalities-app personalities1` příkazem `docker compose up --build`).
+2. V prohlížeči otevři **http://localhost:33001** a přihlas se výchozím účtem (`john.newbie@world.com` / `john.newbie@world.com`).
+3. V DevTools (`F12`) → **Application / Storage → Cookies → `http://localhost:33001`** zkopíruj hodnotu cookie **`authorization`**.
+4. Vlož ji do `.env` jako `GQL_TOKEN=<hodnota>` (bez uvozovek a bez `Bearer `).
+   *(Token má standardní platnost 1 hodinu – po vypršení zkopíruj nový a restartuj kontejner příkazem `docker compose up -d --force-recreate`.)*
+
+---
+
 ## Spuštění v Dockeru (AI Web Interface)
 
-1. Zkopíruj šablonu proměnných a vyplň `AI_MODEL`, `AI_BASE_URL`, `AI_API_KEY` (případně `GITHUB_TOKEN`, `GQL_ENDPOINT`, `WORKSPACE_HOST_DIR`):
-   ```bash
-   cp .env.example .env
-   ```
-   > Pokud ti GraphQL server běží na hostitelském počítači, nastav v `.env` `GQL_ENDPOINT=http://host.docker.internal:33008/gql`.
-
+1. Připrav soubor `.env` podle sekce výše.
 2. Sestav a spusť kontejner:
    ```bash
-   docker compose up --build
+   docker compose up -d --build
    ```
-
-3. Otevři webové AI rozhraní v prohlížeči:
-   **http://localhost:7932**
+3. Otevři webové AI rozhraní v prohlížeči na **http://localhost:7932** (nebo na portu nastaveném v `AGENT_PORT`, např. `http://localhost:7933`).
+4. Logy zkontroluješ příkazem:
+   ```bash
+   docker logs -f shared-ai-agent
+   ```
 
 ### Ruční build a běh bez Docker Compose
 ```bash
@@ -46,6 +107,8 @@ docker run --rm -p 7932:7932 \
   -v /cesta/k/repozitaru-tymu:/workspace:ro \
   shared-ai-agent:latest
 ```
+
+---
 
 ## Lokální instalace a spuštění (bez Dockeru)
 
@@ -72,11 +135,7 @@ python main.py --env-file .env --workspace /cesta/k/repozitaru-tymu --web
 - `--disable-gql` – vypne GraphQL toolset (pokud neběží žádný GQL server)
 - `--host` / `--port` – adresa a port pro `--web` režim
 
-## Připojení GitHub MCP serveru
-
-Stačí v `.env` nastavit `GITHUB_TOKEN` (GitHub Personal Access Token). Agent se automaticky připojí na vzdálený GitHub MCP server (`https://api.githubcopilot.com/mcp/`):
-- Výchozí sady nástrojů: `GITHUB_MCP_TOOLSETS=repos,issues,pull_requests`
-- Výchozí režim: `GITHUB_MCP_READONLY=true` (bezpečný režim jen pro čtení; pro zápis nastav `false`)
+---
 
 ## Testy
 
