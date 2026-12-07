@@ -1,6 +1,6 @@
 # Sdílený PydanticAI Agent (větev `AIAgent`)
 
-Samostatná větev obsahující **pouze definice a nástroje sdíleného PydanticAI agenta** (bez DB/Service/GQL kódu konkrétního subgrafu). Díky tomu si může agenta snadno naklonovat a spouštět libovolný tým ve skupině nad vlastním repozitářem i GraphQL subgrafem — lokálně i v Docker kontejneru (`spl1x/gql-ai-agent`) s webovým AI rozhraním, editací souborů a headless prohlížečem **Playwright Chromium**.
+Samostatná větev obsahující **pouze definice a nástroje sdíleného PydanticAI agenta** (bez DB/Service/GQL kódu konkrétního subgrafu). Díky tomu si může agenta snadno naklonovat a spouštět libovolný tým ve skupině nad vlastním repozitářem i libovolným GraphQL subgrafem postaveným na **`hrbolek/gql_evolution`** — lokálně i v Docker kontejneru (`spl1x/gql-ai-agent`) s webovým AI rozhraním, editací souborů a headless prohlížečem **Playwright Chromium**.
 
 ## Struktura
 
@@ -13,18 +13,29 @@ Samostatná větev obsahující **pouze definice a nástroje sdíleného Pydanti
 ├── .github/workflows/
 │   └── docker-ai-agent.yml       # Automatický build, push na spl1x/gql-ai-agent a sync DOCKERHUB.md
 ├── main.py                       # Vstupní bod (CLI i --web UI)
-├── context.py                    # AgentContext a GraphQL executor (HTTP / in-process)
-├── instructions.md               # Systémové instrukce agenta
+├── context.py                    # AgentContext, autodetekce subgrafu a GraphQL executor (HTTP / in-process)
+├── instructions.md               # Systémové instrukce agenta pro hrbolek/gql_evolution projekty
 ├── toolsets/
 │   ├── repo_toolset.py           # Čtení, vyhledávání, vytváření, editace a mazání souborů ve workspace
 │   ├── browser_toolset.py        # Headless Playwright Chromium (otevření stránky, HTML, kontrola chyb, interakce, screenshot)
-│   ├── gql_toolset.py            # Introspekce, obecné GQL dotazy + gql_personalities dotazy
+│   ├── gql_toolset.py            # Obecný schema-driven GQL toolset pro jakýkoli hrbolek/gql_evolution subgraf
 │   └── github_mcp.py             # Napojení na GitHub MCP server (PydanticAI v1 i v2)
 ├── tests/
 │   └── test_agent_toolsets.py    # Unit testy
 ├── requirements.txt              # Závislosti agenta
 └── .env.example                  # Šablona proměnných prostředí
 ```
+
+## Obecný GraphQL toolset (`hrbolek/gql_evolution`)
+
+`toolsets/gql_toolset.py` neobsahuje žádné natvrdo zakódované doménové modely. Místo toho se dynamicky přizpůsobuje připojenému GraphQL subgrafu podle konvencí `hrbolek/gql_evolution` (`strawberry.federation.Schema`, `*Page`, `*ById`, `*Insert`, `*Update`, `*Delete`, `InputFilter`, error uniony, `lastchange`):
+
+- `list_graphql_operations` – introspekce `__schema`, výpis Query/Mutation operací a automatické seskupení CRUD entit (`*Page`, `*ById`, `*Insert`, `*Update`, `*Delete`),
+- `get_subgraph_sdl` – stažení kompletního Apollo Federation SDL přes `_service { sdl }` včetně `@relation` direktiv,
+- `describe_graphql_type` – detailní popis libovolného Object, Interface, InputObject, Union nebo Enum typu,
+- `query_entity_page` – dynamické dotazování libovolného `*Page` resolveru (automaticky detekuje `skip`, `limit`, `where`, `orderby` a skalární pole entity),
+- `get_entity_by_id` – dynamické načtení záznamu přes libovolný `*ById` resolver,
+- `execute_graphql_query` – spuštění libovolného vlastního dotazu nebo mutace.
 
 ---
 
@@ -50,7 +61,7 @@ cp .env.example .env
 | `AI_API_KEY` | Ano | – | API klíč k modelu. |
 | `GQL_ENDPOINT` | Ne | `http://localhost:33008/gql` | URL GraphQL endpointu. **V Dockeru** proti serveru běžícímu na hostiteli použij `http://host.docker.internal:33008/gql`. Nech prázdné, pokud nechceš GQL připojovat. |
 | `GQL_TOKEN` | Ne | *(prázdné)* | JWT token pro autorizaci proti GraphQL serveru (**bez** prefixu `Bearer `, ten se doplňuje automaticky). |
-| `SUBGRAPH_NAME` | Ne | `gql_personalities` | Název cílového subgrafu v `AgentContext`. |
+| `SUBGRAPH_NAME` | Ne | *(autodetekce)* | Volitelný název cílového subgrafu. Když zůstane prázdný, zjistí se automaticky z `pyproject.toml`, názvu složky workspace, nebo použije výchozí `gql_evolution`. |
 | `GITHUB_TOKEN` | Ne | *(prázdné)* | GitHub Personal Access Token. Při vyplnění se automaticky aktivuje GitHub MCP server; prázdné = MCP vypnuto. |
 | `GITHUB_MCP_URL` | Ne | `https://api.githubcopilot.com/mcp/` | URL vzdáleného GitHub MCP serveru. |
 | `GITHUB_MCP_TOOLSETS` | Ne | `repos,issues,pull_requests` | Čárkou oddělený seznam povolených MCP sad nástrojů. |
@@ -58,10 +69,10 @@ cp .env.example .env
 | `WORKSPACE_DIR` | Ne | `.` | Cesta k pracovnímu repozitáři při lokálním běhu bez Dockeru (v Dockeru se vždy mapuje na `/workspace`). |
 | `WORKSPACE_READONLY` | Ne | `false` | `false` = povoluje agentovi vytvářet, editovat a mazat soubory (a ukládat screenshoty) ve workspace; `true` = jen čtení. |
 | `ENABLE_BROWSER` | Ne | `true` | `true` = aktivní headless Playwright Chromium toolset; `false` = vypnuto. |
-| `WORKSPACE_HOST_DIR` | Ne | `.` | Cesta na hostitelském počítači, která se v Dockeru připojí jako `/workspace` (např. `../gql_evolution-personalities-app`). |
+| `WORKSPACE_HOST_DIR` | Ne | `.` | Cesta na hostitelském počítači, která se v Dockeru připojí jako `/workspace` (např. `../muj-gql-projekt`). |
 | `AGENT_PORT` | Ne | `7932` | Port na hostiteli pro webové AI rozhraní. Pokud je `7932` obsazený jiným kontejnerem, změň např. na `7933`. |
 
-### Příklad `.env` pro Google Gemini + lokální GQL stack v Dockeru
+### Příklad `.env` pro Google Gemini + lokální `gql_evolution` stack v Dockeru
 
 ```env
 AI_MODEL=gemini-2.5-flash
@@ -70,7 +81,7 @@ AI_API_KEY=tvuj-gemini-api-klic
 
 GQL_ENDPOINT=http://host.docker.internal:33008/gql
 GQL_TOKEN=eyJhbGciOiJSUzI1NiIs...
-SUBGRAPH_NAME=gql_personalities
+SUBGRAPH_NAME=
 
 GITHUB_TOKEN=
 GITHUB_MCP_URL=https://api.githubcopilot.com/mcp/
@@ -81,12 +92,12 @@ WORKSPACE_DIR=.
 WORKSPACE_READONLY=false
 ENABLE_BROWSER=true
 AGENT_PORT=7933
-WORKSPACE_HOST_DIR=../gql_evolution-personalities-app
+WORKSPACE_HOST_DIR=../muj-gql-projekt
 ```
 
 ### Jak získat `GQL_TOKEN` (JWT)
 
-1. Spusť backendový GraphQL + auth stack (např. ve druhé složce vytvořené přes `git worktree add ../gql_evolution-personalities-app personalities1` příkazem `docker compose up --build`).
+1. Spusť backendový `gql_evolution` GraphQL + auth stack (např. ve druhé složce přes `docker compose up --build`).
 2. V prohlížeči otevři **http://localhost:33001** a přihlas se výchozím účtem (`john.newbie@world.com` / `john.newbie@world.com`).
 3. V DevTools (`F12`) → **Application / Storage → Cookies → `http://localhost:33001`** zkopíruj hodnotu cookie **`authorization`**.
 4. Vlož ji do `.env` jako `GQL_TOKEN=<hodnota>` (bez uvozovek a bez `Bearer `).

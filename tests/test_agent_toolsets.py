@@ -1,9 +1,16 @@
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
-from context import AgentContext, create_execution_context
+from context import (
+    DEFAULT_SUBGRAPH_NAME,
+    AgentContext,
+    create_execution_context,
+    detect_subgraph_name,
+)
 from toolsets.browser_toolset import (
     _parse_actions,
     _truncate_text,
@@ -15,13 +22,180 @@ from toolsets.github_mcp import (
     build_github_mcp_headers,
     create_github_mcp_toolset,
 )
-from toolsets.gql_toolset import _format_gql_response
+from toolsets.gql_toolset import (
+    _format_gql_response,
+    _format_type_ref,
+    _group_gql_evolution_entities,
+    _select_scalar_fields,
+    _unwrap_named_type,
+    _validate_gql_name,
+    run_describe_graphql_type,
+    run_execute_graphql_query,
+    run_get_entity_by_id,
+    run_get_subgraph_sdl,
+    run_list_graphql_operations,
+    run_query_entity_page,
+)
 from toolsets.repo_toolset import (
     _resolve_within_workspace,
     delete_file_in_workspace,
     edit_file_in_workspace,
     write_file_in_workspace,
 )
+
+
+def _build_fake_gql_evolution_executor():
+    """Simulates any hrbolek/gql_evolution subgraph (e.g. gql_events) for end-to-end tool tests."""
+    recorded_calls: list[tuple[str, dict[str, Any] | None]] = []
+
+    schema_response = {
+        "data": {
+            "__schema": {
+                "queryType": {
+                    "name": "Query",
+                    "fields": [
+                        {
+                            "name": "_service",
+                            "description": "Apollo Federation service",
+                            "args": [],
+                            "type": {"kind": "NON_NULL", "name": None, "ofType": {"kind": "OBJECT", "name": "_Service", "ofType": None}},
+                        },
+                        {
+                            "name": "eventPage",
+                            "description": "Returns paginated events",
+                            "args": [
+                                {"name": "skip", "description": None, "defaultValue": "0", "type": {"kind": "SCALAR", "name": "Int", "ofType": None}},
+                                {"name": "limit", "description": None, "defaultValue": "10", "type": {"kind": "SCALAR", "name": "Int", "ofType": None}},
+                                {"name": "where", "description": None, "defaultValue": None, "type": {"kind": "INPUT_OBJECT", "name": "EventInputFilter", "ofType": None}},
+                                {"name": "orderby", "description": None, "defaultValue": None, "type": {"kind": "SCALAR", "name": "String", "ofType": None}},
+                            ],
+                            "type": {
+                                "kind": "NON_NULL",
+                                "name": None,
+                                "ofType": {
+                                    "kind": "LIST",
+                                    "name": None,
+                                    "ofType": {
+                                        "kind": "NON_NULL",
+                                        "name": None,
+                                        "ofType": {"kind": "OBJECT", "name": "EventGQLModel", "ofType": None},
+                                    },
+                                },
+                            },
+                        },
+                        {
+                            "name": "eventById",
+                            "description": "Returns single event by UUID",
+                            "args": [
+                                {
+                                    "name": "id",
+                                    "description": None,
+                                    "defaultValue": None,
+                                    "type": {"kind": "NON_NULL", "name": None, "ofType": {"kind": "SCALAR", "name": "UUID", "ofType": None}},
+                                }
+                            ],
+                            "type": {"kind": "OBJECT", "name": "EventGQLModel", "ofType": None},
+                        },
+                        {
+                            "name": "simplePage",
+                            "description": "Page without where/orderby",
+                            "args": [
+                                {"name": "limit", "description": None, "defaultValue": "10", "type": {"kind": "SCALAR", "name": "Int", "ofType": None}},
+                            ],
+                            "type": {"kind": "LIST", "name": None, "ofType": {"kind": "OBJECT", "name": "EventGQLModel", "ofType": None}},
+                        },
+                    ],
+                },
+                "mutationType": {
+                    "name": "Mutation",
+                    "fields": [
+                        {
+                            "name": "eventInsert",
+                            "description": "Inserts a new event",
+                            "args": [
+                                {
+                                    "name": "event",
+                                    "description": None,
+                                    "defaultValue": None,
+                                    "type": {"kind": "NON_NULL", "name": None, "ofType": {"kind": "INPUT_OBJECT", "name": "EventInsertGQLModel", "ofType": None}},
+                                }
+                            ],
+                            "type": {"kind": "UNION", "name": "EventInsertResult", "ofType": None},
+                        },
+                        {
+                            "name": "eventUpdate",
+                            "description": "Updates an event",
+                            "args": [],
+                            "type": {"kind": "UNION", "name": "EventUpdateResult", "ofType": None},
+                        },
+                        {
+                            "name": "eventDelete",
+                            "description": "Deletes an event",
+                            "args": [],
+                            "type": {"kind": "UNION", "name": "EventDeleteResult", "ofType": None},
+                        },
+                    ],
+                },
+            }
+        }
+    }
+
+    types_map: dict[str, dict[str, Any]] = {
+        "EventGQLModel": {
+            "kind": "OBJECT",
+            "name": "EventGQLModel",
+            "description": "Event entity",
+            "interfaces": [{"name": "BaseGQLModel"}],
+            "fields": [
+                {"name": "id", "description": None, "args": [], "type": {"kind": "NON_NULL", "name": None, "ofType": {"kind": "SCALAR", "name": "UUID", "ofType": None}}},
+                {"name": "name", "description": None, "args": [], "type": {"kind": "SCALAR", "name": "String", "ofType": None}},
+                {"name": "lastchange", "description": None, "args": [], "type": {"kind": "SCALAR", "name": "DateTime", "ofType": None}},
+                {"name": "status", "description": None, "args": [], "type": {"kind": "ENUM", "name": "EventStatus", "ofType": None}},
+                # Relation object should be skipped by auto-scalar selection
+                {"name": "masterEvent", "description": None, "args": [], "type": {"kind": "OBJECT", "name": "EventGQLModel", "ofType": None}},
+                # Field with required arg should be skipped by auto-scalar selection
+                {
+                    "name": "formattedName",
+                    "description": None,
+                    "args": [{"name": "locale", "defaultValue": None, "type": {"kind": "NON_NULL", "name": None, "ofType": {"kind": "SCALAR", "name": "String", "ofType": None}}}],
+                    "type": {"kind": "SCALAR", "name": "String", "ofType": None},
+                },
+            ],
+            "inputFields": None,
+            "possibleTypes": None,
+            "enumValues": None,
+        },
+        "EventInsertResult": {
+            "kind": "UNION",
+            "name": "EventInsertResult",
+            "description": "Insert result union",
+            "interfaces": None,
+            "fields": None,
+            "inputFields": None,
+            "possibleTypes": [
+                {"kind": "OBJECT", "name": "EventGQLModel"},
+                {"kind": "OBJECT", "name": "EventGQLModelInsertError"},
+            ],
+            "enumValues": None,
+        },
+    }
+
+    async def fake_executor(query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+        recorded_calls.append((query, variables))
+        if "IntrospectRootOperations" in query:
+            return schema_response
+        if "DescribeGraphQLType" in query:
+            type_name = (variables or {}).get("name", "")
+            return {"data": {"__type": types_map.get(type_name)}}
+        if "_service { sdl }" in query:
+            return {"data": {"_service": {"sdl": "type EventGQLModel { id: UUID! name: String }"}}}
+        if "DynamicPage" in query:
+            return {"data": {"eventPage": [{"id": "evt-1", "name": "Kickoff", "lastchange": "2026-01-01T00:00:00"}]}}
+        if "DynamicById" in query:
+            return {"data": {"eventById": {"id": (variables or {}).get("id"), "name": "Kickoff"}}}
+        return {"data": {"custom": "ok", "vars": variables}}
+
+    return fake_executor, recorded_calls
 
 
 class TestContextAndGitHubMCP(unittest.TestCase):
@@ -43,6 +217,20 @@ class TestContextAndGitHubMCP(unittest.TestCase):
         self.assertEqual(result, {"data": {"hello": "world"}, "errors": None})
         self.assertEqual(schema.last_query, "{ hello }")
         self.assertEqual(schema.last_variables, {"x": 1})
+
+    def test_detect_subgraph_name_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "gql_events_repo"
+            root.mkdir()
+            self.assertEqual(detect_subgraph_name(root, "explicit_name"), "explicit_name")
+            self.assertEqual(detect_subgraph_name(root, ""), "gql_events_repo")
+
+            (root / "pyproject.toml").write_text('[project]\nname = "gql_events"\n', encoding="utf-8")
+            self.assertEqual(detect_subgraph_name(root, None), "gql_events")
+
+            generic_dir = Path(tmp) / "workspace"
+            generic_dir.mkdir()
+            self.assertEqual(detect_subgraph_name(generic_dir, None), DEFAULT_SUBGRAPH_NAME)
 
     def test_github_mcp_headers_readonly(self) -> None:
         headers = build_github_mcp_headers("ghp_test_token")
@@ -118,10 +306,10 @@ class TestWorkspaceAndGQLToolsets(unittest.TestCase):
                 write_file_in_workspace(root, ".", "bad")
 
     def test_format_gql_response(self) -> None:
-        ok = _format_gql_response({"data": {"personalDataPage": [{"id": "1"}]}}, "personalDataPage")
+        ok = _format_gql_response({"data": {"eventPage": [{"id": "1"}]}}, "eventPage")
         self.assertIn('"id": "1"', ok)
 
-        empty = _format_gql_response({"data": {"personalDataPage": []}}, "personalDataPage")
+        empty = _format_gql_response({"data": {"eventPage": []}}, "eventPage")
         self.assertIn("No records", empty)
 
         err = _format_gql_response({"errors": [{"message": "Unauthorized"}]})
@@ -129,8 +317,134 @@ class TestWorkspaceAndGQLToolsets(unittest.TestCase):
 
     def test_agent_context_defaults(self) -> None:
         ctx = AgentContext()
-        self.assertEqual(ctx.subgraph_name, "gql_personalities")
+        self.assertEqual(ctx.subgraph_name, DEFAULT_SUBGRAPH_NAME)
         self.assertTrue(ctx.workspace_dir.is_absolute())
+
+
+class TestGenericGQLToolsetHelpersAndFlows(unittest.TestCase):
+    def test_validate_gql_name(self) -> None:
+        self.assertEqual(_validate_gql_name(" eventPage "), "eventPage")
+        self.assertEqual(_validate_gql_name("EventGQLModel_v2"), "EventGQLModel_v2")
+        for bad in ("eventPage { id }", "123invalid", "", "a-b", "event;drop"):
+            with self.assertRaises(ValueError):
+                _validate_gql_name(bad)
+
+    def test_format_and_unwrap_type_ref(self) -> None:
+        nested = {
+            "kind": "NON_NULL",
+            "name": None,
+            "ofType": {
+                "kind": "LIST",
+                "name": None,
+                "ofType": {
+                    "kind": "NON_NULL",
+                    "name": None,
+                    "ofType": {"kind": "OBJECT", "name": "EventGQLModel", "ofType": None},
+                },
+            },
+        }
+        self.assertEqual(_format_type_ref(nested), "[EventGQLModel!]!")
+        self.assertEqual(_unwrap_named_type(nested), ("OBJECT", "EventGQLModel"))
+
+    def test_group_gql_evolution_entities(self) -> None:
+        grouped = _group_gql_evolution_entities(
+            [{"name": "_service"}, {"name": "eventPage"}, {"name": "eventById"}, {"name": "groupPage"}],
+            [{"name": "eventInsert"}, {"name": "eventUpdate"}, {"name": "eventDelete"}, {"name": "groupInsert"}],
+        )
+        self.assertEqual(
+            grouped,
+            {
+                "event": {
+                    "page": "eventPage",
+                    "by_id": "eventById",
+                    "insert": "eventInsert",
+                    "update": "eventUpdate",
+                    "delete": "eventDelete",
+                },
+                "group": {
+                    "page": "groupPage",
+                    "insert": "groupInsert",
+                },
+            },
+        )
+
+    def test_select_scalar_fields(self) -> None:
+        type_info = {
+            "fields": [
+                {"name": "id", "args": [], "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "UUID"}}},
+                {"name": "status", "args": [], "type": {"kind": "ENUM", "name": "Status"}},
+                {"name": "owner", "args": [], "type": {"kind": "OBJECT", "name": "UserGQLModel"}},
+                {
+                    "name": "needsArg",
+                    "args": [{"name": "x", "defaultValue": None, "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "Int"}}}],
+                    "type": {"kind": "SCALAR", "name": "String"},
+                },
+            ]
+        }
+        self.assertEqual(_select_scalar_fields(type_info), ["id", "status"])
+
+    def test_list_operations_and_sdl_and_describe_type(self) -> None:
+        executor, _ = _build_fake_gql_evolution_executor()
+        deps = AgentContext(subgraph_name="gql_events", executor=executor)
+
+        ops_raw = asyncio.run(run_list_graphql_operations(deps))
+        ops = json.loads(ops_raw)
+        self.assertEqual(ops["subgraph"], "gql_events")
+        self.assertIn("event", ops["entities_detected"])
+        self.assertEqual(ops["entities_detected"]["event"]["page"], "eventPage")
+        self.assertEqual(ops["entities_detected"]["event"]["insert"], "eventInsert")
+        self.assertFalse(any(q["name"] == "_service" for q in ops["queries"]))
+
+        filtered = json.loads(asyncio.run(run_list_graphql_operations(deps, filter_text="simple")))
+        self.assertEqual([q["name"] for q in filtered["queries"]], ["simplePage"])
+
+        sdl = asyncio.run(run_get_subgraph_sdl(deps, max_chars=20))
+        self.assertIn("truncated", sdl)
+
+        union_info = json.loads(asyncio.run(run_describe_graphql_type(deps, "EventInsertResult")))
+        self.assertEqual(union_info["kind"], "UNION")
+        self.assertEqual(union_info["possibleTypes"], ["EventGQLModel", "EventGQLModelInsertError"])
+
+    def test_dynamic_page_and_by_id_and_execute_query(self) -> None:
+        executor, calls = _build_fake_gql_evolution_executor()
+        deps = AgentContext(subgraph_name="gql_events", executor=executor)
+
+        page_out = asyncio.run(
+            run_query_entity_page(
+                deps,
+                page_field="eventPage",
+                limit=5,
+                skip=10,
+                where_json='{"name": {"_ilike": "%kick%"}}',
+                orderby="name",
+            )
+        )
+        self.assertIn("Kickoff", page_out)
+        page_query, page_vars = calls[-1]
+        self.assertIn("$where: EventInputFilter", page_query)
+        self.assertIn("$orderby: String", page_query)
+        self.assertIn("id", page_query)
+        self.assertIn("status", page_query)
+        self.assertNotIn("masterEvent", page_query)
+        self.assertNotIn("formattedName", page_query)
+        self.assertEqual(page_vars, {"skip": 10, "limit": 5, "where": {"name": {"_ilike": "%kick%"}}, "orderby": "name"})
+
+        unsupported_where = asyncio.run(
+            run_query_entity_page(deps, page_field="simplePage", where_json='{"id": {"_eq": "1"}}')
+        )
+        self.assertIn("does not support a 'where'", unsupported_where)
+
+        by_id_out = asyncio.run(run_get_entity_by_id(deps, by_id_field="eventById", id="evt-42"))
+        self.assertIn("evt-42", by_id_out)
+        by_id_query, by_id_vars = calls[-1]
+        self.assertIn("query DynamicById($id: UUID!)", by_id_query)
+        self.assertEqual(by_id_vars, {"id": "evt-42"})
+
+        custom_out = asyncio.run(run_execute_graphql_query(deps, "{ custom }", '{"flag": true}'))
+        self.assertIn('"flag": true', custom_out)
+
+        bad_vars = asyncio.run(run_execute_graphql_query(deps, "{ custom }", "[]"))
+        self.assertIn("expected a JSON object", bad_vars)
 
 
 class TestBrowserToolsetHelpers(unittest.TestCase):

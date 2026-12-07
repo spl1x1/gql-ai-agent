@@ -10,7 +10,11 @@ from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
-from context import AgentContext, create_http_execution_context
+from context import (
+    AgentContext,
+    create_http_execution_context,
+    detect_subgraph_name,
+)
 from toolsets import (
     create_browser_toolset,
     create_github_mcp_toolset,
@@ -93,6 +97,8 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
             load_dotenv(default_env)
 
     workspace_raw = args.workspace or os.getenv("WORKSPACE_DIR") or "."
+    workspace_dir = Path(workspace_raw).resolve()
+    subgraph_name = detect_subgraph_name(workspace_dir, os.getenv("SUBGRAPH_NAME"))
     workspace_readonly = args.workspace_readonly or _parse_bool(
         os.getenv("WORKSPACE_READONLY"),
         default=False,
@@ -105,7 +111,7 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         "AI_MODEL": os.getenv("AI_MODEL"),
         "AI_BASE_URL": os.getenv("AI_BASE_URL"),
         "AI_API_KEY": os.getenv("AI_API_KEY"),
-        "SUBGRAPH_NAME": os.getenv("SUBGRAPH_NAME", "gql_personalities"),
+        "SUBGRAPH_NAME": subgraph_name,
         "GQL_ENDPOINT": os.getenv("GQL_ENDPOINT", "http://localhost:33008/gql"),
         "GQL_TOKEN": os.getenv("GQL_TOKEN"),
         "GITHUB_TOKEN": os.getenv("GITHUB_TOKEN"),
@@ -115,7 +121,7 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
             DEFAULT_GITHUB_MCP_TOOLSETS,
         ),
         "GITHUB_MCP_READONLY": _parse_bool(os.getenv("GITHUB_MCP_READONLY"), default=True),
-        "WORKSPACE_DIR": Path(workspace_raw).resolve(),
+        "WORKSPACE_DIR": workspace_dir,
         "WORKSPACE_READONLY": workspace_readonly,
         "INSTRUCTIONS_FILE": args.instructions,
         "ENABLE_BROWSER": enable_browser,
@@ -197,6 +203,7 @@ def main() -> None:
     print(f"AI model:     {config['AI_MODEL']}")
     print(f"AI endpoint:  {config['AI_BASE_URL']}")
     print(f"Workspace:    {config['WORKSPACE_DIR']} ({workspace_mode})")
+    print(f"Subgraph:     {config['SUBGRAPH_NAME']}")
     print(f"Browser:      {'enabled (Playwright Chromium)' if config['ENABLE_BROWSER'] else 'disabled'}")
     print(f"GQL endpoint: {config['GQL_ENDPOINT'] if executor else 'disabled'}")
     print(f"GitHub MCP:   {'enabled' if github_mcp_enabled else 'disabled (GITHUB_TOKEN not set)'}")

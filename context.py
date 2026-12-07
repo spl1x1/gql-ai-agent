@@ -1,13 +1,45 @@
 from __future__ import annotations
 
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+
+DEFAULT_SUBGRAPH_NAME = "gql_evolution"
+_GENERIC_DIR_NAMES = {"", ".", "/", "workspace", "app", "src"}
 
 GraphQLExecutor = Callable[
     [str, dict[str, Any] | None],
     Awaitable[dict[str, Any]],
 ]
+
+
+def detect_subgraph_name(
+    workspace_dir: Path,
+    configured_name: str | None = None,
+) -> str:
+    """Resolve the target subgraph name from explicit config, pyproject.toml, or workspace folder."""
+    if configured_name and configured_name.strip():
+        return configured_name.strip()
+
+    pyproject_path = workspace_dir / "pyproject.toml"
+    if pyproject_path.is_file():
+        try:
+            data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+            project_name = (
+                (data.get("project") or {}).get("name")
+                or ((data.get("tool") or {}).get("poetry") or {}).get("name")
+            )
+            if isinstance(project_name, str) and project_name.strip():
+                return project_name.strip()
+        except Exception:
+            pass
+
+    dir_name = workspace_dir.resolve().name.strip()
+    if dir_name.lower() not in _GENERIC_DIR_NAMES:
+        return dir_name
+
+    return DEFAULT_SUBGRAPH_NAME
 
 
 def create_execution_context(schema: Any) -> GraphQLExecutor:
@@ -69,7 +101,7 @@ def create_http_execution_context(
 class AgentContext:
     """Runtime dependencies shared across all agent toolsets."""
 
-    subgraph_name: str = "gql_personalities"
+    subgraph_name: str = DEFAULT_SUBGRAPH_NAME
     executor: GraphQLExecutor | None = None
     workspace_dir: Path = field(default_factory=lambda: Path.cwd().resolve())
     user_id: str | None = None
