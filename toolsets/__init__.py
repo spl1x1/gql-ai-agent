@@ -3,14 +3,20 @@ from __future__ import annotations
 from typing import Any
 
 __all__ = [
+    "SQLiteMemoryStore",
     "create_browser_toolset",
     "create_gql_toolset",
     "create_github_mcp_toolset",
+    "create_memory_toolset",
     "create_repo_toolset",
 ]
 
 
 def __getattr__(name: str) -> Any:
+    if name == "SQLiteMemoryStore":
+        from .memory_toolset import SQLiteMemoryStore
+
+        return SQLiteMemoryStore
     if name == "create_browser_toolset":
         from .browser_toolset import create_browser_toolset
 
@@ -23,6 +29,10 @@ def __getattr__(name: str) -> Any:
         from .github_mcp import create_github_mcp_toolset
 
         return create_github_mcp_toolset
+    if name == "create_memory_toolset":
+        from .memory_toolset import create_memory_toolset
+
+        return create_memory_toolset
     if name == "create_repo_toolset":
         from .repo_toolset import create_repo_toolset
 

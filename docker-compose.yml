@@ -13,8 +13,13 @@ services:
         required: false
     environment:
       WORKSPACE_DIR: /workspace
+      MEMORY_DIR: /data/memory
     volumes:
       - "${WORKSPACE_HOST_DIR:-.}:/workspace"
+      - "agent_memory:/data/memory"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
+
+volumes:
+  agent_memory:

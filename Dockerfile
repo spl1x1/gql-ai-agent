@@ -6,6 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     HOME=/app \
     WORKSPACE_DIR=/workspace \
+    MEMORY_DIR=/data/memory \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 WORKDIR /app
@@ -22,10 +23,10 @@ RUN apt-get update \
 COPY main.py context.py instructions.md ./
 COPY toolsets ./toolsets
 
-RUN mkdir -p /workspace /app/.cache \
+RUN mkdir -p /workspace /data/memory /app/.cache \
     && groupadd --system app \
     && useradd --system --gid app --home-dir /app --no-create-home --shell /usr/sbin/nologin app \
-    && chown -R app:app /app /workspace
+    && chown -R app:app /app /workspace /data/memory
 
 USER app
 

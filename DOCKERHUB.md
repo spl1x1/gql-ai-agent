@@ -1,7 +1,7 @@
 # GQL AI Agent (`spl1x/gql-ai-agent`)
 
 Kontejner se sdíleným **PydanticAI agentem** a vestavěným **webovým AI chat rozhraním** (port `7932`).
-Podporuje napojení na libovolný OpenAI-compatible LLM endpoint (Google Gemini, OpenAI, lokální modely), libovolný GraphQL subgraf založený na **`hrbolek/gql_evolution`** (dynamická introspekce schématu, Apollo Federation SDL `_service { sdl }`, automatické `*Page` / `*ById` dotazy i libovolné mutace), čtení i editaci souborů připojeného repozitáře (`/workspace`), headless prohlížeč **Playwright Chromium** a vzdálený **GitHub MCP server**.
+Podporuje napojení na libovolný OpenAI-compatible LLM endpoint (Google Gemini, OpenAI, lokální modely), libovolný GraphQL subgraf založený na **`hrbolek/gql_evolution`** (dynamická introspekce schématu, Apollo Federation SDL `_service { sdl }`, automatické `*Page` / `*ById` dotazy i libovolné mutace), čtení i editaci souborů připojeného repozitáře (`/workspace`), perzistentní dlouhodobou paměť (SQLite + FTS5), headless prohlížeč **Playwright Chromium** a vzdálený **GitHub MCP server**.
 
 ---
 
@@ -13,6 +13,7 @@ Podporuje napojení na libovolný OpenAI-compatible LLM endpoint (Google Gemini,
 docker run --rm --shm-size=1g -p 7932:7932 \
   --env-file .env \
   -v /cesta/k/repozitaru:/workspace \
+  -v gql-ai-agent-memory:/data/memory \
   --add-host=host.docker.internal:host-gateway \
   spl1x/gql-ai-agent:latest
 ```
@@ -33,11 +34,16 @@ services:
       - .env
     environment:
       WORKSPACE_DIR: /workspace
+      MEMORY_DIR: /data/memory
     volumes:
       - "${WORKSPACE_HOST_DIR:-.}:/workspace"
+      - "agent_memory:/data/memory"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
+
+volumes:
+  agent_memory:
 ```
 
 Spuštění:
@@ -59,12 +65,17 @@ docker compose up -d
 | `GQL_ENDPOINT` | Ne | `http://localhost:33008/gql` | URL GraphQL subgrafu (`hrbolek/gql_evolution`). Pro server běžící na hostiteli použij `http://host.docker.internal:33008/gql`. Prázdná hodnota = GQL toolset vypnut. |
 | `GQL_TOKEN` | Ne | *(prázdné)* | JWT token pro autorizaci proti GraphQL endpointu (**bez** prefixu `Bearer `, doplňuje se automaticky). |
 | `SUBGRAPH_NAME` | Ne | *(autodetekce)* | Volitelný název subgrafu. Když zůstane prázdný, zjistí se automaticky z `pyproject.toml` ve `/workspace`, názvu složky, nebo použije `gql_evolution`. |
+| `PROJECT_REPO_URL` | Ne | *(prázdné)* | Volitelný odkaz na Git repozitář cílového projektu (např. `https://github.com/org/muj-gql-projekt.git`). Předává se agentovi do běhového kontextu (včetně `owner/repo` pro GitHub MCP). |
 | `GITHUB_TOKEN` | Ne | *(prázdné)* | GitHub Personal Access Token. Po vyplnění se automaticky připojí GitHub MCP server. |
 | `GITHUB_MCP_URL` | Ne | `https://api.githubcopilot.com/mcp/` | URL vzdáleného GitHub MCP serveru. |
 | `GITHUB_MCP_TOOLSETS` | Ne | `repos,issues,pull_requests` | Čárkou oddělený seznam aktivních GitHub MCP toolsetů. |
 | `GITHUB_MCP_READONLY` | Ne | `true` | `true` = bezpečný read-only režim pro GitHub MCP; `false` = povolí i zápisové operace. |
 | `WORKSPACE_DIR` | Ne | `/workspace` | Cesta uvnitř kontejneru, kterou agent čte/upravuje přes workspace nástroje. |
 | `WORKSPACE_READONLY` | Ne | `false` | `false` = povoluje editaci, vytváření a mazání souborů (a screenshoty); `true` = režim jen pro čtení. |
+| `ENABLE_MEMORY` | Ne | `true` | `true` = zapnutá perzistentní SQLite dlouhodobá paměť; `false` = vypnuto. |
+| `MEMORY_DIR` | Ne | `/data/memory` | Adresář pro `memory.db` uvnitř kontejneru (připojený na perzistentní volume). |
+| `MEMORY_READONLY` | Ne | `false` | `true` = agent může paměť pouze číst a vyhledávat. |
+| `MEMORY_PROMPT_MAX_CHARS` | Ne | `3000` | Maximální délka souhrnu paměti automaticky vkládaného do instrukcí agenta. |
 | `ENABLE_BROWSER` | Ne | `true` | `true` = aktivní headless Playwright Chromium toolset; `false` = vypnuto. |
 | `WORKSPACE_HOST_DIR` | Ne | `.` | *(Docker Compose)* Složka na hostiteli připojená do `/workspace`. |
 | `AGENT_PORT` | Ne | `7932` | *(Docker Compose)* Port na hostiteli (změň např. na `7933`, pokud je `7932` obsazený). |
@@ -83,6 +94,7 @@ AI_API_KEY=tvuj-api-klic
 GQL_ENDPOINT=http://host.docker.internal:33008/gql
 GQL_TOKEN=eyJhbGciOiJSUzI1NiIs...
 SUBGRAPH_NAME=
+PROJECT_REPO_URL=https://github.com/org/muj-gql-projekt.git
 
 # Volitelný GitHub MCP server
 GITHUB_TOKEN=
@@ -90,8 +102,10 @@ GITHUB_MCP_URL=https://api.githubcopilot.com/mcp/
 GITHUB_MCP_TOOLSETS=repos,issues,pull_requests
 GITHUB_MCP_READONLY=true
 
-# Workspace a headless browser
+# Workspace, paměť a headless browser
 WORKSPACE_READONLY=false
+ENABLE_MEMORY=true
+MEMORY_READONLY=false
 ENABLE_BROWSER=true
 
 # Docker Compose
@@ -104,11 +118,14 @@ WORKSPACE_HOST_DIR=../muj-gql-projekt
 ## Porty, svazky a CLI režim
 
 - **Port:** `7932` (HTTP Web UI + healthcheck na `/`)
-- **Svazek:** `/workspace` (pro editaci souborů připojit read-write; pro čistě read-only režim připoj `:ro` a nastav `WORKSPACE_READONLY=true`)
+- **Svazky:**
+  - `/workspace` – zdrojový kód cílového projektu (pro editaci read-write; pro read-only připoj `:ro` a nastav `WORKSPACE_READONLY=true`),
+  - `/data/memory` – perzistentní SQLite databáze dlouhodobé paměti agenta (`memory.db`).
 - **Spuštění v interaktivním CLI režimu místo Web UI:**
   ```bash
   docker run --rm -it --shm-size=1g --env-file .env \
     -v /cesta/k/repozitaru:/workspace \
+    -v gql-ai-agent-memory:/data/memory \
     spl1x/gql-ai-agent:latest \
     python main.py --workspace /workspace
   ```

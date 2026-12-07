@@ -10,6 +10,7 @@ from context import (
     AgentContext,
     create_execution_context,
     detect_subgraph_name,
+    parse_github_repo_slug,
 )
 from toolsets.browser_toolset import (
     _parse_actions,
@@ -35,6 +36,14 @@ from toolsets.gql_toolset import (
     run_get_subgraph_sdl,
     run_list_graphql_operations,
     run_query_entity_page,
+)
+from toolsets.memory_toolset import (
+    SQLiteMemoryStore,
+    detect_secret_in_text,
+    run_memory_forget,
+    run_memory_list,
+    run_memory_recall,
+    run_memory_remember,
 )
 from toolsets.repo_toolset import (
     _resolve_within_workspace,
@@ -232,6 +241,22 @@ class TestContextAndGitHubMCP(unittest.TestCase):
             generic_dir.mkdir()
             self.assertEqual(detect_subgraph_name(generic_dir, None), DEFAULT_SUBGRAPH_NAME)
 
+    def test_parse_github_repo_slug(self) -> None:
+        self.assertEqual(
+            parse_github_repo_slug("https://github.com/example-org/gql_example.git"),
+            "example-org/gql_example",
+        )
+        self.assertEqual(
+            parse_github_repo_slug("https://github.com/example-org/gql_example/"),
+            "example-org/gql_example",
+        )
+        self.assertEqual(
+            parse_github_repo_slug("git@github.com:example-org/gql_example.git"),
+            "example-org/gql_example",
+        )
+        self.assertIsNone(parse_github_repo_slug("https://gitlab.com/org/repo.git"))
+        self.assertIsNone(parse_github_repo_slug(None))
+
     def test_github_mcp_headers_readonly(self) -> None:
         headers = build_github_mcp_headers("ghp_test_token")
         self.assertEqual(headers["Authorization"], "Bearer ghp_test_token")
@@ -319,6 +344,8 @@ class TestWorkspaceAndGQLToolsets(unittest.TestCase):
         ctx = AgentContext()
         self.assertEqual(ctx.subgraph_name, DEFAULT_SUBGRAPH_NAME)
         self.assertTrue(ctx.workspace_dir.is_absolute())
+        self.assertIsNone(ctx.project_repo_url)
+        self.assertIsNone(ctx.memory_store)
 
 
 class TestGenericGQLToolsetHelpersAndFlows(unittest.TestCase):
@@ -473,6 +500,143 @@ class TestBrowserToolsetHelpers(unittest.TestCase):
         truncated = _truncate_text("abcdefghij", 4)
         self.assertTrue(truncated.startswith("abcd"))
         self.assertIn("truncated 6 chars", truncated)
+
+
+class TestSQLiteMemoryToolset(unittest.TestCase):
+    def test_secret_detection_blocks_credentials(self) -> None:
+        self.assertIsNone(detect_secret_in_text("Entity EventGQLModel uses UUID primary keys."))
+        self.assertIsNotNone(
+            detect_secret_in_text("token eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456")
+        )
+        self.assertIsNotNone(detect_secret_in_text("AI_API_KEY=sk-1234567890abcdef1234567890"))
+        self.assertIsNotNone(detect_secret_in_text("ghp_1234567890abcdefghij1234567890"))
+        self.assertIsNotNone(detect_secret_in_text("Authorization: Bearer abcdefghijklmnopqrstuvwxyz1234"))
+
+    def test_sqlite_memory_persistence_upsert_recall_and_scope_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "nested" / "memory.db"
+            store = SQLiteMemoryStore(db_path)
+            try:
+                created = store.remember(
+                    "EventUpdate vyžaduje aktuální lastchange před mutací.",
+                    subgraph_name="gql_events",
+                    category="graphql",
+                    key="events.optimistic_lock",
+                    tags=["Mutation", "lastchange", "mutation"],
+                    pinned=True,
+                )
+                self.assertEqual(created["action"], "created")
+                self.assertEqual(created["memory"]["scope"], "subgraph:gql_events")
+                self.assertEqual(created["memory"]["tags"], ["mutation", "lastchange"])
+                self.assertTrue(created["memory"]["pinned"])
+
+                # Upsert with the same key in the same subgraph updates in place
+                updated = store.remember(
+                    "EventUpdate i EventDelete vyžadují aktuální lastchange.",
+                    subgraph_name="gql_events",
+                    category="graphql",
+                    key="events.optimistic_lock",
+                    tags=["lastchange"],
+                    pinned=True,
+                )
+                self.assertEqual(updated["action"], "updated")
+                self.assertEqual(updated["memory"]["id"], created["memory"]["id"])
+
+                # Global preference + another subgraph memory
+                store.remember(
+                    "Tým preferuje stručné odpovědi v češtině.",
+                    subgraph_name="gql_events",
+                    scope="global",
+                    category="preference",
+                    key="team.language",
+                    pinned=True,
+                )
+                store.remember(
+                    "Subgraf gql_groups používá vlastní groupPage resolver.",
+                    subgraph_name="gql_groups",
+                    category="graphql",
+                    key="groups.page",
+                )
+            finally:
+                store.close()
+
+            # Re-open from disk to verify persistence across restarts
+            reopened = SQLiteMemoryStore(db_path)
+            try:
+                # Scope isolation: gql_events sees its own + global, NOT gql_groups
+                events_list = reopened.list_memories(subgraph_name="gql_events", scope="all")
+                keys = {item["key"] for item in events_list}
+                self.assertEqual(keys, {"events.optimistic_lock", "team.language"})
+
+                # FTS5 recall with punctuation/special chars
+                recalled = reopened.recall(
+                    "EventDelete: lastchange!",
+                    subgraph_name="gql_events",
+                    scope="all",
+                )
+                self.assertEqual(len(recalled), 1)
+                self.assertEqual(recalled[0]["key"], "events.optimistic_lock")
+
+                # Prompt summary contains pinned facts and respects max_chars
+                summary = reopened.render_prompt_summary("gql_events", max_chars=2000)
+                self.assertIn("events.optimistic_lock", summary)
+                self.assertIn("team.language", summary)
+                self.assertNotIn("groups.page", summary)
+
+                short_summary = reopened.render_prompt_summary("gql_events", max_chars=260)
+                self.assertLessEqual(len(short_summary), 265)
+
+                # Forget by key
+                deleted = reopened.forget("events.optimistic_lock", subgraph_name="gql_events")
+                self.assertTrue(deleted["deleted"])
+                missing = reopened.forget("events.optimistic_lock", subgraph_name="gql_events")
+                self.assertFalse(missing["deleted"])
+            finally:
+                reopened.close()
+
+    def test_memory_async_runners_and_disabled_store(self) -> None:
+        disabled_deps = AgentContext(subgraph_name="gql_events", memory_store=None)
+        self.assertIn("not enabled", asyncio.run(run_memory_list(disabled_deps)))
+
+        store = SQLiteMemoryStore(":memory:")
+        try:
+            deps = AgentContext(subgraph_name="gql_events", memory_store=store)
+            # Empty summary returns empty string (no prompt overhead)
+            self.assertEqual(store.render_prompt_summary("gql_events"), "")
+
+            saved = json.loads(
+                asyncio.run(
+                    run_memory_remember(
+                        deps,
+                        content="Testy spouštíme přes pytest tests/ -v.",
+                        category="convention",
+                        key="tests.command",
+                        tags=["pytest"],
+                        pinned=True,
+                    )
+                )
+            )
+            self.assertEqual(saved["action"], "created")
+            mem_id = str(saved["memory"]["id"])
+
+            # Secret guard returns clean error message via runner
+            err_msg = asyncio.run(
+                run_memory_remember(deps, content="Klíč je sk-1234567890abcdef1234567890")
+            )
+            self.assertIn("Refusing to store sensitive credential", err_msg)
+
+            recalled = json.loads(asyncio.run(run_memory_recall(deps, query="pytest")))
+            self.assertEqual(len(recalled), 1)
+            self.assertEqual(recalled[0]["key"], "tests.command")
+
+            listed = json.loads(asyncio.run(run_memory_list(deps, pinned_only=True)))
+            self.assertEqual(len(listed), 1)
+
+            forgotten = json.loads(asyncio.run(run_memory_forget(deps, identifier=mem_id)))
+            self.assertTrue(forgotten["deleted"])
+            self.assertIn("No memories stored", asyncio.run(run_memory_list(deps)))
+        finally:
+            store.close()
 
 
 if __name__ == "__main__":

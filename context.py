@@ -1,17 +1,37 @@
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
+
+if TYPE_CHECKING:
+    from toolsets.memory_toolset import SQLiteMemoryStore
 
 DEFAULT_SUBGRAPH_NAME = "gql_evolution"
 _GENERIC_DIR_NAMES = {"", ".", "/", "workspace", "app", "src"}
+_GITHUB_REPO_RE = re.compile(
+    r"^(?:https?://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
 
 GraphQLExecutor = Callable[
     [str, dict[str, Any] | None],
     Awaitable[dict[str, Any]],
 ]
+
+
+def is_running_in_docker() -> bool:
+    """Return True when executing inside a Docker container."""
+    return Path("/.dockerenv").exists()
+
+
+def parse_github_repo_slug(repo_url: str | None) -> str | None:
+    """Extract 'owner/repo' from a GitHub HTTPS or SSH repository URL."""
+    if not repo_url:
+        return None
+    match = _GITHUB_REPO_RE.match(repo_url.strip())
+    return match.group(1) if match else None
 
 
 def detect_subgraph_name(
@@ -106,3 +126,5 @@ class AgentContext:
     workspace_dir: Path = field(default_factory=lambda: Path.cwd().resolve())
     user_id: str | None = None
     authorization_token: str | None = None
+    project_repo_url: str | None = None
+    memory_store: SQLiteMemoryStore | None = None

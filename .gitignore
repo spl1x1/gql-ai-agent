@@ -14,6 +14,9 @@ htmlcov/
 !.env.example
 *env*.txt
 
+# Persistent agent memory (local runs)
+.agent_memory/
+
 # Editors & OS
 .idea/
 .vscode/

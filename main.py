@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
@@ -14,11 +14,15 @@ from context import (
     AgentContext,
     create_http_execution_context,
     detect_subgraph_name,
+    is_running_in_docker,
+    parse_github_repo_slug,
 )
 from toolsets import (
+    SQLiteMemoryStore,
     create_browser_toolset,
     create_github_mcp_toolset,
     create_gql_toolset,
+    create_memory_toolset,
     create_repo_toolset,
 )
 from toolsets.github_mcp import (
@@ -28,6 +32,8 @@ from toolsets.github_mcp import (
 
 AGENT_ROOT = Path(__file__).resolve().parent
 DEFAULT_INSTRUCTIONS_FILE = AGENT_ROOT / "instructions.md"
+DEFAULT_MEMORY_DIR = AGENT_ROOT / ".agent_memory"
+DEFAULT_MEMORY_PROMPT_MAX_CHARS = 3000
 
 
 def parse_args() -> argparse.Namespace:
@@ -46,6 +52,12 @@ def parse_args() -> argparse.Namespace:
         help="Path to target repository workspace (overrides WORKSPACE_DIR).",
     )
     parser.add_argument(
+        "--project-repo-url",
+        type=str,
+        default=None,
+        help="Git repository URL of the target project (overrides PROJECT_REPO_URL).",
+    )
+    parser.add_argument(
         "--instructions",
         type=Path,
         default=DEFAULT_INSTRUCTIONS_FILE,
@@ -62,6 +74,22 @@ def parse_args() -> argparse.Namespace:
         "--workspace-readonly",
         action="store_true",
         help="Disable file write/edit/delete tools in workspace.",
+    )
+    parser.add_argument(
+        "--memory-dir",
+        type=Path,
+        default=None,
+        help="Directory for persistent SQLite memory database (overrides MEMORY_DIR).",
+    )
+    parser.add_argument(
+        "--memory-readonly",
+        action="store_true",
+        help="Disable writing/deleting persistent memory entries.",
+    )
+    parser.add_argument(
+        "--disable-memory",
+        action="store_true",
+        help="Disable persistent SQLite long-term memory.",
     )
     parser.add_argument(
         "--disable-browser",
@@ -87,6 +115,16 @@ def _parse_bool(value: str | None, default: bool = True) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _parse_int(value: str | None, default: int, *, minimum: int = 0) -> int:
+    if value is None or not value.strip():
+        return default
+    try:
+        parsed = int(value.strip())
+    except ValueError:
+        return default
+    return max(minimum, parsed)
+
+
 def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
     if args.env_file:
         print(f"Loading environment variables from {args.env_file}")
@@ -99,6 +137,8 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
     workspace_raw = args.workspace or os.getenv("WORKSPACE_DIR") or "."
     workspace_dir = Path(workspace_raw).resolve()
     subgraph_name = detect_subgraph_name(workspace_dir, os.getenv("SUBGRAPH_NAME"))
+    project_repo_raw = args.project_repo_url or os.getenv("PROJECT_REPO_URL") or ""
+    project_repo_url = project_repo_raw.strip() or None
     workspace_readonly = args.workspace_readonly or _parse_bool(
         os.getenv("WORKSPACE_READONLY"),
         default=False,
@@ -107,11 +147,27 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         os.getenv("ENABLE_BROWSER"),
         default=True,
     )
+    enable_memory = (not args.disable_memory) and _parse_bool(
+        os.getenv("ENABLE_MEMORY"),
+        default=True,
+    )
+    memory_raw = args.memory_dir or os.getenv("MEMORY_DIR") or DEFAULT_MEMORY_DIR
+    memory_dir = Path(memory_raw).resolve()
+    memory_readonly = args.memory_readonly or _parse_bool(
+        os.getenv("MEMORY_READONLY"),
+        default=False,
+    )
+    memory_prompt_max_chars = _parse_int(
+        os.getenv("MEMORY_PROMPT_MAX_CHARS"),
+        DEFAULT_MEMORY_PROMPT_MAX_CHARS,
+        minimum=0,
+    )
     return {
         "AI_MODEL": os.getenv("AI_MODEL"),
         "AI_BASE_URL": os.getenv("AI_BASE_URL"),
         "AI_API_KEY": os.getenv("AI_API_KEY"),
         "SUBGRAPH_NAME": subgraph_name,
+        "PROJECT_REPO_URL": project_repo_url,
         "GQL_ENDPOINT": os.getenv("GQL_ENDPOINT", "http://localhost:33008/gql"),
         "GQL_TOKEN": os.getenv("GQL_TOKEN"),
         "GITHUB_TOKEN": os.getenv("GITHUB_TOKEN"),
@@ -127,6 +183,10 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         "ENABLE_BROWSER": enable_browser,
         "ENABLE_GQL": not args.disable_gql,
         "ENABLE_GITHUB_MCP": not args.disable_github_mcp,
+        "ENABLE_MEMORY": enable_memory,
+        "MEMORY_DIR": memory_dir,
+        "MEMORY_READONLY": memory_readonly,
+        "MEMORY_PROMPT_MAX_CHARS": memory_prompt_max_chars,
     }
 
 
@@ -155,6 +215,9 @@ def create_agent(config: dict[str, Any]) -> Agent[AgentContext]:
     if config["ENABLE_GQL"] and config["GQL_ENDPOINT"]:
         toolsets.append(create_gql_toolset())
 
+    if config["ENABLE_MEMORY"]:
+        toolsets.append(create_memory_toolset(allow_write=not config["MEMORY_READONLY"]))
+
     if config["ENABLE_GITHUB_MCP"] and config["GITHUB_TOKEN"]:
         toolsets.append(
             create_github_mcp_toolset(
@@ -167,12 +230,43 @@ def create_agent(config: dict[str, Any]) -> Agent[AgentContext]:
 
     instructions = load_instructions(config["INSTRUCTIONS_FILE"])
 
-    return Agent(
+    agent = Agent(
         model,
         deps_type=AgentContext,
         toolsets=toolsets,
         instructions=instructions,
     )
+
+    @agent.instructions
+    def runtime_environment_instructions(ctx: RunContext[AgentContext]) -> str:
+        lines: list[str] = [
+            "## Běhový kontext",
+            f"- Aktivní subgraf: `{ctx.deps.subgraph_name}`",
+        ]
+        if ctx.deps.project_repo_url:
+            slug = parse_github_repo_slug(ctx.deps.project_repo_url)
+            slug_hint = f" (GitHub: `{slug}`)" if slug else ""
+            lines.append(f"- Repozitář projektu (`PROJECT_REPO_URL`): `{ctx.deps.project_repo_url}`{slug_hint}")
+        if is_running_in_docker():
+            lines.append(
+                "- Prostředí: Docker kontejner (pro přístup ke službám běžícím na hostiteli "
+                "používej místo `localhost`/`127.0.0.1` adresu `host.docker.internal`)."
+            )
+        return "\n".join(lines)
+
+    if config["ENABLE_MEMORY"]:
+        max_chars = int(config.get("MEMORY_PROMPT_MAX_CHARS", DEFAULT_MEMORY_PROMPT_MAX_CHARS))
+
+        @agent.instructions
+        def persistent_memory_instructions(ctx: RunContext[AgentContext]) -> str:
+            if ctx.deps.memory_store is None:
+                return ""
+            return ctx.deps.memory_store.render_prompt_summary(
+                ctx.deps.subgraph_name,
+                max_chars=max_chars,
+            )
+
+    return agent
 
 
 def main() -> None:
@@ -188,35 +282,49 @@ def main() -> None:
         if config["ENABLE_GQL"] and config["GQL_ENDPOINT"]
         else None
     )
+    memory_db_path = config["MEMORY_DIR"] / "memory.db"
+    memory_store = SQLiteMemoryStore(memory_db_path) if config["ENABLE_MEMORY"] else None
+
     deps = AgentContext(
         subgraph_name=config["SUBGRAPH_NAME"],
         executor=executor,
         workspace_dir=config["WORKSPACE_DIR"],
         authorization_token=config["GQL_TOKEN"],
+        project_repo_url=config["PROJECT_REPO_URL"],
+        memory_store=memory_store,
     )
 
     agent = create_agent(config)
     github_mcp_enabled = bool(config["ENABLE_GITHUB_MCP"] and config["GITHUB_TOKEN"])
     workspace_mode = "read-only" if config["WORKSPACE_READONLY"] else "read-write"
+    memory_mode = "read-only" if config["MEMORY_READONLY"] else "read-write"
 
     print("Shared PydanticAI Agent")
     print(f"AI model:     {config['AI_MODEL']}")
     print(f"AI endpoint:  {config['AI_BASE_URL']}")
     print(f"Workspace:    {config['WORKSPACE_DIR']} ({workspace_mode})")
     print(f"Subgraph:     {config['SUBGRAPH_NAME']}")
+    print(f"Project repo: {config['PROJECT_REPO_URL'] or '(not set)'}")
     print(f"Browser:      {'enabled (Playwright Chromium)' if config['ENABLE_BROWSER'] else 'disabled'}")
     print(f"GQL endpoint: {config['GQL_ENDPOINT'] if executor else 'disabled'}")
+    print(
+        f"Memory:       {f'{memory_db_path} ({memory_mode})' if memory_store else 'disabled'}"
+    )
     print(f"GitHub MCP:   {'enabled' if github_mcp_enabled else 'disabled (GITHUB_TOKEN not set)'}")
     print()
 
-    if args.web:
-        import uvicorn
+    try:
+        if args.web:
+            import uvicorn
 
-        app = agent.to_web(deps=deps, allowed_hosts=["*"])
-        print(f"Web UI:       http://localhost:{args.port}")
-        uvicorn.run(app, host=args.host, port=args.port)
-    else:
-        agent.to_cli_sync(deps=deps)
+            app = agent.to_web(deps=deps, allowed_hosts=["*"])
+            print(f"Web UI:       http://localhost:{args.port}")
+            uvicorn.run(app, host=args.host, port=args.port)
+        else:
+            agent.to_cli_sync(deps=deps)
+    finally:
+        if memory_store is not None:
+            memory_store.close()
 
 
 if __name__ == "__main__":
