@@ -14,9 +14,12 @@ services:
     environment:
       WORKSPACE_DIR: /workspace
       MEMORY_DIR: /data/memory
+    group_add:
+      - "${DOCKER_GID:-0}"
     volumes:
       - "${WORKSPACE_HOST_DIR:-.}:/workspace"
       - "agent_memory:/data/memory"
+      - "${DOCKER_SOCKET_PATH:-/var/run/docker.sock}:/var/run/docker.sock"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

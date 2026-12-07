@@ -18,12 +18,17 @@ from context import (
     parse_github_repo_slug,
 )
 from toolsets import (
+    GQLTokenManager,
     SQLiteMemoryStore,
     create_browser_toolset,
+    create_docker_toolset,
+    create_git_toolset,
     create_github_mcp_toolset,
     create_gql_toolset,
     create_memory_toolset,
     create_repo_toolset,
+    create_shell_toolset,
+    create_task_toolset,
 )
 from toolsets.github_mcp import (
     DEFAULT_GITHUB_MCP_TOOLSETS,
@@ -92,6 +97,26 @@ def parse_args() -> argparse.Namespace:
         help="Disable persistent SQLite long-term memory.",
     )
     parser.add_argument(
+        "--enable-docker-access",
+        action="store_true",
+        help="Enable Docker socket toolset (overrides ENABLE_DOCKER_ACCESS).",
+    )
+    parser.add_argument(
+        "--disable-docker-access",
+        action="store_true",
+        help="Disable Docker socket toolset even if ENABLE_DOCKER_ACCESS=true.",
+    )
+    parser.add_argument(
+        "--gql-auto-auth",
+        action="store_true",
+        help="Enable lazy automatic GraphQL JWT acquisition/refresh (overrides GQL_AUTO_AUTH).",
+    )
+    parser.add_argument(
+        "--disable-gql-auto-auth",
+        action="store_true",
+        help="Disable automatic GraphQL JWT acquisition even if GQL_AUTO_AUTH=true.",
+    )
+    parser.add_argument(
         "--disable-browser",
         action="store_true",
         help="Disable headless Playwright browser toolset.",
@@ -105,6 +130,21 @@ def parse_args() -> argparse.Namespace:
         "--disable-gql",
         action="store_true",
         help="Disable GraphQL toolset.",
+    )
+    parser.add_argument(
+        "--disable-shell",
+        action="store_true",
+        help="Disable shell command execution toolset.",
+    )
+    parser.add_argument(
+        "--disable-tasks",
+        action="store_true",
+        help="Disable structured task planning toolset.",
+    )
+    parser.add_argument(
+        "--disable-git",
+        action="store_true",
+        help="Disable structured git toolset.",
     )
     return parser.parse_args()
 
@@ -143,6 +183,18 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         os.getenv("WORKSPACE_READONLY"),
         default=False,
     )
+    enable_git = (not args.disable_git) and _parse_bool(
+        os.getenv("ENABLE_GIT"),
+        default=True,
+    )
+    enable_shell = (not args.disable_shell) and _parse_bool(
+        os.getenv("ENABLE_SHELL"),
+        default=True,
+    )
+    enable_tasks = (not args.disable_tasks) and _parse_bool(
+        os.getenv("ENABLE_TASKS"),
+        default=True,
+    )
     enable_browser = (not args.disable_browser) and _parse_bool(
         os.getenv("ENABLE_BROWSER"),
         default=True,
@@ -162,6 +214,31 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         DEFAULT_MEMORY_PROMPT_MAX_CHARS,
         minimum=0,
     )
+    if args.disable_docker_access:
+        enable_docker_access = False
+    elif args.enable_docker_access:
+        enable_docker_access = True
+    else:
+        enable_docker_access = _parse_bool(
+            os.getenv("ENABLE_DOCKER_ACCESS"),
+            default=False,
+        )
+    docker_compose_project = (os.getenv("DOCKER_COMPOSE_PROJECT") or "").strip() or None
+
+    if args.disable_gql_auto_auth:
+        gql_auto_auth = False
+    elif args.gql_auto_auth:
+        gql_auto_auth = True
+    else:
+        gql_auto_auth = _parse_bool(
+            os.getenv("GQL_AUTO_AUTH"),
+            default=True,
+        )
+    gql_token = (os.getenv("GQL_TOKEN") or "").strip() or None
+    gql_auth_url = (os.getenv("GQL_AUTH_URL") or "").strip() or None
+    gql_auth_username = (os.getenv("GQL_AUTH_USERNAME") or "").strip() or None
+    gql_auth_password = (os.getenv("GQL_AUTH_PASSWORD") or "").strip() or None
+
     return {
         "AI_MODEL": os.getenv("AI_MODEL"),
         "AI_BASE_URL": os.getenv("AI_BASE_URL"),
@@ -169,7 +246,11 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         "SUBGRAPH_NAME": subgraph_name,
         "PROJECT_REPO_URL": project_repo_url,
         "GQL_ENDPOINT": os.getenv("GQL_ENDPOINT", "http://localhost:33008/gql"),
-        "GQL_TOKEN": os.getenv("GQL_TOKEN"),
+        "GQL_TOKEN": gql_token,
+        "GQL_AUTO_AUTH": gql_auto_auth,
+        "GQL_AUTH_URL": gql_auth_url,
+        "GQL_AUTH_USERNAME": gql_auth_username,
+        "GQL_AUTH_PASSWORD": gql_auth_password,
         "GITHUB_TOKEN": os.getenv("GITHUB_TOKEN"),
         "GITHUB_MCP_URL": os.getenv("GITHUB_MCP_URL", DEFAULT_GITHUB_MCP_URL),
         "GITHUB_MCP_TOOLSETS": os.getenv(
@@ -182,11 +263,16 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         "INSTRUCTIONS_FILE": args.instructions,
         "ENABLE_BROWSER": enable_browser,
         "ENABLE_GQL": not args.disable_gql,
+        "ENABLE_GIT": enable_git,
+        "ENABLE_SHELL": enable_shell,
+        "ENABLE_TASKS": enable_tasks,
         "ENABLE_GITHUB_MCP": not args.disable_github_mcp,
         "ENABLE_MEMORY": enable_memory,
         "MEMORY_DIR": memory_dir,
         "MEMORY_READONLY": memory_readonly,
         "MEMORY_PROMPT_MAX_CHARS": memory_prompt_max_chars,
+        "ENABLE_DOCKER_ACCESS": enable_docker_access,
+        "DOCKER_COMPOSE_PROJECT": docker_compose_project,
     }
 
 
@@ -209,6 +295,15 @@ def create_agent(config: dict[str, Any]) -> Agent[AgentContext]:
     allow_write = not config["WORKSPACE_READONLY"]
     toolsets: list[Any] = [create_repo_toolset(allow_write=allow_write)]
 
+    if config["ENABLE_GIT"]:
+        toolsets.append(create_git_toolset())
+
+    if config["ENABLE_SHELL"]:
+        toolsets.append(create_shell_toolset())
+
+    if config["ENABLE_TASKS"]:
+        toolsets.append(create_task_toolset())
+
     if config["ENABLE_BROWSER"]:
         toolsets.append(create_browser_toolset(allow_screenshots=allow_write))
 
@@ -217,6 +312,9 @@ def create_agent(config: dict[str, Any]) -> Agent[AgentContext]:
 
     if config["ENABLE_MEMORY"]:
         toolsets.append(create_memory_toolset(allow_write=not config["MEMORY_READONLY"]))
+
+    if config["ENABLE_DOCKER_ACCESS"]:
+        toolsets.append(create_docker_toolset())
 
     if config["ENABLE_GITHUB_MCP"] and config["GITHUB_TOKEN"]:
         toolsets.append(
@@ -247,6 +345,8 @@ def create_agent(config: dict[str, Any]) -> Agent[AgentContext]:
             slug = parse_github_repo_slug(ctx.deps.project_repo_url)
             slug_hint = f" (GitHub: `{slug}`)" if slug else ""
             lines.append(f"- Repozitář projektu (`PROJECT_REPO_URL`): `{ctx.deps.project_repo_url}`{slug_hint}")
+        if ctx.deps.docker_compose_project:
+            lines.append(f"- Docker Compose projekt (`DOCKER_COMPOSE_PROJECT`): `{ctx.deps.docker_compose_project}`")
         if is_running_in_docker():
             lines.append(
                 "- Prostředí: Docker kontejner (pro přístup ke službám běžícím na hostiteli "
@@ -277,9 +377,28 @@ def main() -> None:
         if not config[key]:
             raise RuntimeError(f"{key} is not configured. Copy .env.example to .env and fill it in.")
 
+    gql_enabled = bool(config["ENABLE_GQL"] and config["GQL_ENDPOINT"])
+    token_manager = (
+        GQLTokenManager(
+            static_token=config["GQL_TOKEN"],
+            auto_auth=config["GQL_AUTO_AUTH"],
+            auth_url=config["GQL_AUTH_URL"],
+            username=config["GQL_AUTH_USERNAME"],
+            password=config["GQL_AUTH_PASSWORD"],
+            workspace_dir=config["WORKSPACE_DIR"],
+            gql_endpoint=config["GQL_ENDPOINT"],
+            allow_browser_fallback=config["ENABLE_BROWSER"],
+        )
+        if gql_enabled
+        else None
+    )
     executor = (
-        create_http_execution_context(config["GQL_ENDPOINT"], config["GQL_TOKEN"])
-        if config["ENABLE_GQL"] and config["GQL_ENDPOINT"]
+        create_http_execution_context(
+            config["GQL_ENDPOINT"],
+            config["GQL_TOKEN"],
+            token_manager=token_manager,
+        )
+        if gql_enabled
         else None
     )
     memory_db_path = config["MEMORY_DIR"] / "memory.db"
@@ -290,9 +409,13 @@ def main() -> None:
         executor=executor,
         workspace_dir=config["WORKSPACE_DIR"],
         authorization_token=config["GQL_TOKEN"],
+        token_manager=token_manager,
         project_repo_url=config["PROJECT_REPO_URL"],
+        docker_compose_project=config["DOCKER_COMPOSE_PROJECT"],
         memory_store=memory_store,
     )
+    if token_manager is not None:
+        token_manager.set_on_token_updated(lambda tok: setattr(deps, "authorization_token", tok))
 
     agent = create_agent(config)
     github_mcp_enabled = bool(config["ENABLE_GITHUB_MCP"] and config["GITHUB_TOKEN"])
@@ -305,10 +428,18 @@ def main() -> None:
     print(f"Workspace:    {config['WORKSPACE_DIR']} ({workspace_mode})")
     print(f"Subgraph:     {config['SUBGRAPH_NAME']}")
     print(f"Project repo: {config['PROJECT_REPO_URL'] or '(not set)'}")
+    print(f"Git toolset:  {'enabled' if config['ENABLE_GIT'] else 'disabled'}")
+    print(f"Shell:        {'enabled' if config['ENABLE_SHELL'] else 'disabled'}")
+    print(f"Tasks:        {'enabled' if config['ENABLE_TASKS'] else 'disabled'}")
     print(f"Browser:      {'enabled (Playwright Chromium)' if config['ENABLE_BROWSER'] else 'disabled'}")
     print(f"GQL endpoint: {config['GQL_ENDPOINT'] if executor else 'disabled'}")
+    if token_manager is not None:
+        print(f"GQL auth:     {token_manager.describe_mode()}")
     print(
         f"Memory:       {f'{memory_db_path} ({memory_mode})' if memory_store else 'disabled'}"
+    )
+    print(
+        f"Docker:       {'enabled (Docker socket)' if config['ENABLE_DOCKER_ACCESS'] else 'disabled (ENABLE_DOCKER_ACCESS=false)'}"
     )
     print(f"GitHub MCP:   {'enabled' if github_mcp_enabled else 'disabled (GITHUB_TOKEN not set)'}")
     print()
