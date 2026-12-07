@@ -1,13 +1,13 @@
 # Sdílený PydanticAI Agent (větev `AIAgent`)
 
-Samostatná větev obsahující **pouze definice a nástroje sdíleného PydanticAI agenta** (bez DB/Service/GQL kódu konkrétního subgrafu). Díky tomu si může agenta snadno naklonovat a spouštět libovolný tým ve skupině nad vlastním repozitářem i libovolným GraphQL subgrafem postaveným na **`hrbolek/gql_evolution`** — lokálně i v Docker kontejneru (`spl1x/gql-ai-agent`) s webovým AI rozhraním, editací souborů, spouštěním terminálových příkazů (`pytest`, `git`, `pip`), strukturovaným plánováním úkolů, perzistentní dlouhodobou pamětí (SQLite + FTS5) a headless prohlížečem **Playwright Chromium**.
+Samostatná větev obsahující **pouze definice a nástroje sdíleného PydanticAI agenta** (bez DB/Service/GQL kódu konkrétního subgrafu). Díky tomu si může agenta snadno naklonovat a spouštět libovolný tým ve skupině nad vlastním repozitářem i libovolným GraphQL subgrafem postaveným na **`hrbolek/gql_evolution`** — lokálně i v Docker kontejneru (`spl1x/gql-ai-agent`) s webovým AI rozhraním, editací souborů, spouštěním terminálových příkazů (`pytest`, `git`, `pip`), strukturovaným plánováním úkolů, perzistentní dlouhodobou pamětí (SQLite + FTS5), volitelným řízením Docker kontejnerů a headless prohlížečem **Playwright Chromium**.
 
 ## Struktura
 
 ```text
 .
-├── Dockerfile                    # Kontejner s PydanticAI Web UI (port 7932) + Playwright Chromium
-├── docker-compose.yml            # Jednoduché spuštění kontejneru + připojení workspace a memory volume
+├── Dockerfile                    # Kontejner s PydanticAI Web UI (port 7932), Docker CLI/Compose a Playwright Chromium
+├── docker-compose.yml            # Jednoduché spuštění kontejneru + připojení workspace, memory volume a Docker socketu
 ├── DOCKERHUB.md                  # Poznámky a dokumentace proměnných pro Docker Hub
 ├── .dockerignore
 ├── .github/workflows/
@@ -22,6 +22,7 @@ Samostatná větev obsahující **pouze definice a nástroje sdíleného Pydanti
 │   ├── browser_toolset.py        # Headless Playwright Chromium (otevření stránky, HTML, kontrola chyb, interakce, screenshot)
 │   ├── gql_toolset.py            # Obecný schema-driven GQL toolset pro jakýkoli hrbolek/gql_evolution subgraf
 │   ├── memory_toolset.py         # Perzistentní dlouhodobá paměť (SQLite + FTS5, izolace podle subgrafu)
+│   ├── docker_toolset.py         # Volitelná správa Docker/Compose kontejnerů přes Docker socket (ENABLE_DOCKER_ACCESS)
 │   └── github_mcp.py             # Napojení na GitHub MCP server (PydanticAI v1 i v2)
 ├── tests/
 │   └── test_agent_toolsets.py    # Unit testy
@@ -50,6 +51,17 @@ Samostatná větev obsahující **pouze definice a nástroje sdíleného Pydanti
 - `memory_forget` – smazání zastaralého záznamu podle ID nebo klíče.
 
 Připnuté (`pinned=True`) a nejnovější záznamy se automaticky vkládají do kontextu agenta přes dynamické `@agent.instructions` (limit řídí `MEMORY_PROMPT_MAX_CHARS`). V Docker Compose je databáze uložena v perzistentním volume `agent_memory:/data/memory`, takže přežije restart i rebuild kontejneru a nezanáší `/workspace`.
+
+## Správa Docker kontejnerů (`ENABLE_DOCKER_ACCESS`)
+
+Volitelný `toolsets/docker_toolset.py` (z bezpečnostních důvodů výchozí `ENABLE_DOCKER_ACCESS=false`) dává agentovi přístup k Docker socketu (`/var/run/docker.sock`) pomocí vestavěného Docker CLI a Docker Compose v2:
+
+- `docker_list_containers` – výpis kontejnerů včetně `compose_project` a `compose_service`,
+- `docker_container_logs` – čtení posledních logů kontejneru,
+- `docker_start_container` / `docker_stop_container` / `docker_restart_container` – řízení jednotlivých kontejnerů (s ochranou proti zastavení/restartu samotného kontejneru `gql-ai-agent`),
+- `docker_compose_ps` / `docker_compose_restart` / `docker_compose_rebuild` – kontrola, restart a znovusestavení (`up -d --build --force-recreate` / `build --no-cache`) služeb připojeného projektu.
+
+> **Bezpečnostní upozornění:** Připojení `/var/run/docker.sock` poskytuje vysoká oprávnění nad hostitelským Docker daemonem. Nastav `ENABLE_DOCKER_ACCESS=true` pouze v důvěryhodném lokálním vývojovém prostředí; na Linuxu případně nastav `DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)`.
 
 ---
 
@@ -87,6 +99,9 @@ cp .env.example .env
 | `MEMORY_DIR` | Ne | `.agent_memory` | Adresář pro `memory.db` při lokálním běhu (v Dockeru se mapuje na `/data/memory`). |
 | `MEMORY_READONLY` | Ne | `false` | `true` = agent může paměť pouze číst a vyhledávat, bez zápisu/mazání. |
 | `MEMORY_PROMPT_MAX_CHARS` | Ne | `3000` | Maximální délka souhrnu paměti automaticky vkládaného do instrukcí agenta (`0` = vypnout auto-injekci). |
+| `ENABLE_DOCKER_ACCESS` | Ne | `false` | `true` = povolí agentovi nástroje pro spouštění, restart a rebuild Docker/Compose kontejnerů přes Docker socket. |
+| `DOCKER_COMPOSE_PROJECT` | Ne | *(prázdné)* | Volitelný výchozí název Docker Compose projektu (`-p`) pro `docker_compose_*` nástroje. |
+| `DOCKER_GID` | Ne | `0` | *(Docker Compose)* GID skupiny `/var/run/docker.sock` na hostiteli (`0` na macOS Docker Desktop; na Linuxu `stat -c '%g' /var/run/docker.sock`). |
 | `ENABLE_BROWSER` | Ne | `true` | `true` = aktivní headless Playwright Chromium toolset; `false` = vypnuto. |
 | `WORKSPACE_HOST_DIR` | Ne | `.` | Cesta na hostitelském počítači, která se v Dockeru připojí jako `/workspace` (např. `../muj-gql-projekt`). |
 | `AGENT_PORT` | Ne | `7932` | Port na hostiteli pro webové AI rozhraní. Pokud je `7932` obsazený jiným kontejnerem, změň např. na `7933`. |
@@ -114,6 +129,9 @@ ENABLE_MEMORY=true
 MEMORY_DIR=.agent_memory
 MEMORY_READONLY=false
 MEMORY_PROMPT_MAX_CHARS=3000
+ENABLE_DOCKER_ACCESS=false
+DOCKER_COMPOSE_PROJECT=
+DOCKER_GID=0
 ENABLE_BROWSER=true
 AGENT_PORT=7933
 WORKSPACE_HOST_DIR=../muj-gql-projekt
@@ -132,7 +150,7 @@ WORKSPACE_HOST_DIR=../muj-gql-projekt
 ## Spuštění v Dockeru (AI Web Interface)
 
 1. Připrav soubor `.env` podle sekce výše.
-2. Sestav a spusť kontejner (součástí imagu je i předinstalovaný Playwright Chromium):
+2. Sestav a spusť kontejner (součástí imagu je i předinstalovaný Playwright Chromium a Docker CLI):
    ```bash
    docker compose up -d --build
    ```
@@ -147,8 +165,10 @@ WORKSPACE_HOST_DIR=../muj-gql-projekt
 docker build -t spl1x/gql-ai-agent:latest .
 docker run --rm --shm-size=1g -p 7932:7932 \
   --env-file .env \
+  --group-add 0 \
   -v /cesta/k/repozitaru-tymu:/workspace \
   -v gql-ai-agent-memory:/data/memory \
+  -v /var/run/docker.sock:/var/run/docker.sock \
   spl1x/gql-ai-agent:latest
 ```
 
@@ -181,6 +201,7 @@ python main.py --env-file .env --workspace /cesta/k/repozitaru-tymu --web
 - `--memory-dir cesta/ke/slozce` – vlastní adresář pro SQLite soubor `memory.db`
 - `--memory-readonly` – zakáže ukládání a mazání v perzistentní paměti (jen čtení)
 - `--disable-memory` – vypne perzistentní dlouhodobou paměť
+- `--enable-docker-access` / `--disable-docker-access` – zapne nebo vypne nástroje pro správu Docker kontejnerů
 - `--disable-browser` – vypne headless Playwright prohlížeč
 - `--disable-github-mcp` – vypne GitHub MCP i když je v `.env` nastaven `GITHUB_TOKEN`
 - `--disable-gql` – vypne GraphQL toolset (pokud neběží žádný GQL server)

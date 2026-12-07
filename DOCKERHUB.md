@@ -1,7 +1,7 @@
 # GQL AI Agent (`spl1x/gql-ai-agent`)
 
 Kontejner se sdíleným **PydanticAI agentem** a vestavěným **webovým AI chat rozhraním** (port `7932`).
-Podporuje napojení na libovolný OpenAI-compatible LLM endpoint (Google Gemini, OpenAI, lokální modely), libovolný GraphQL subgraf založený na **`hrbolek/gql_evolution`** (dynamická introspekce schématu, Apollo Federation SDL `_service { sdl }`, automatické `*Page` / `*ById` dotazy i libovolné mutace), čtení i editaci souborů připojeného repozitáře (`/workspace`), perzistentní dlouhodobou paměť (SQLite + FTS5), headless prohlížeč **Playwright Chromium** a vzdálený **GitHub MCP server**.
+Podporuje napojení na libovolný OpenAI-compatible LLM endpoint (Google Gemini, OpenAI, lokální modely), libovolný GraphQL subgraf založený na **`hrbolek/gql_evolution`** (dynamická introspekce schématu, Apollo Federation SDL `_service { sdl }`, automatické `*Page` / `*ById` dotazy i libovolné mutace), čtení i editaci souborů připojeného repozitáře (`/workspace`), perzistentní dlouhodobou paměť (SQLite + FTS5), volitelnou správu Docker kontejnerů (`ENABLE_DOCKER_ACCESS`), headless prohlížeč **Playwright Chromium** a vzdálený **GitHub MCP server**.
 
 ---
 
@@ -12,8 +12,10 @@ Podporuje napojení na libovolný OpenAI-compatible LLM endpoint (Google Gemini,
 ```bash
 docker run --rm --shm-size=1g -p 7932:7932 \
   --env-file .env \
+  --group-add 0 \
   -v /cesta/k/repozitaru:/workspace \
   -v gql-ai-agent-memory:/data/memory \
+  -v /var/run/docker.sock:/var/run/docker.sock \
   --add-host=host.docker.internal:host-gateway \
   spl1x/gql-ai-agent:latest
 ```
@@ -35,9 +37,12 @@ services:
     environment:
       WORKSPACE_DIR: /workspace
       MEMORY_DIR: /data/memory
+    group_add:
+      - "${DOCKER_GID:-0}"
     volumes:
       - "${WORKSPACE_HOST_DIR:-.}:/workspace"
       - "agent_memory:/data/memory"
+      - "${DOCKER_SOCKET_PATH:-/var/run/docker.sock}:/var/run/docker.sock"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
@@ -76,6 +81,9 @@ docker compose up -d
 | `MEMORY_DIR` | Ne | `/data/memory` | Adresář pro `memory.db` uvnitř kontejneru (připojený na perzistentní volume). |
 | `MEMORY_READONLY` | Ne | `false` | `true` = agent může paměť pouze číst a vyhledávat. |
 | `MEMORY_PROMPT_MAX_CHARS` | Ne | `3000` | Maximální délka souhrnu paměti automaticky vkládaného do instrukcí agenta. |
+| `ENABLE_DOCKER_ACCESS` | Ne | `false` | `true` = povolí agentovi spouštět, restartovat a znovusestavovat kontejnery přes `/var/run/docker.sock`. |
+| `DOCKER_COMPOSE_PROJECT` | Ne | *(prázdné)* | Volitelný výchozí název Docker Compose projektu (`-p`). |
+| `DOCKER_GID` | Ne | `0` | *(Docker Compose)* GID skupiny `/var/run/docker.sock` na hostiteli (`0` na macOS Docker Desktop; Linux: `stat -c '%g' /var/run/docker.sock`). |
 | `ENABLE_BROWSER` | Ne | `true` | `true` = aktivní headless Playwright Chromium toolset; `false` = vypnuto. |
 | `WORKSPACE_HOST_DIR` | Ne | `.` | *(Docker Compose)* Složka na hostiteli připojená do `/workspace`. |
 | `AGENT_PORT` | Ne | `7932` | *(Docker Compose)* Port na hostiteli (změň např. na `7933`, pokud je `7932` obsazený). |
@@ -102,10 +110,12 @@ GITHUB_MCP_URL=https://api.githubcopilot.com/mcp/
 GITHUB_MCP_TOOLSETS=repos,issues,pull_requests
 GITHUB_MCP_READONLY=true
 
-# Workspace, paměť a headless browser
+# Workspace, paměť, Docker socket a headless browser
 WORKSPACE_READONLY=false
 ENABLE_MEMORY=true
 MEMORY_READONLY=false
+ENABLE_DOCKER_ACCESS=false
+DOCKER_GID=0
 ENABLE_BROWSER=true
 
 # Docker Compose
@@ -120,7 +130,8 @@ WORKSPACE_HOST_DIR=../muj-gql-projekt
 - **Port:** `7932` (HTTP Web UI + healthcheck na `/`)
 - **Svazky:**
   - `/workspace` – zdrojový kód cílového projektu (pro editaci read-write; pro read-only připoj `:ro` a nastav `WORKSPACE_READONLY=true`),
-  - `/data/memory` – perzistentní SQLite databáze dlouhodobé paměti agenta (`memory.db`).
+  - `/data/memory` – perzistentní SQLite databáze dlouhodobé paměti agenta (`memory.db`),
+  - `/var/run/docker.sock` – volitelný přístup k Docker daemonu (aktivuje se proměnnou `ENABLE_DOCKER_ACCESS=true`).
 - **Spuštění v interaktivním CLI režimu místo Web UI:**
   ```bash
   docker run --rm -it --shm-size=1g --env-file .env \

@@ -127,4 +127,5 @@ class AgentContext:
     user_id: str | None = None
     authorization_token: str | None = None
     project_repo_url: str | None = None
+    docker_compose_project: str | None = None
     memory_store: SQLiteMemoryStore | None = None

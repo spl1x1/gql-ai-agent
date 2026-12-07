@@ -20,6 +20,7 @@ from context import (
 from toolsets import (
     SQLiteMemoryStore,
     create_browser_toolset,
+    create_docker_toolset,
     create_git_toolset,
     create_github_mcp_toolset,
     create_gql_toolset,
@@ -93,6 +94,16 @@ def parse_args() -> argparse.Namespace:
         "--disable-memory",
         action="store_true",
         help="Disable persistent SQLite long-term memory.",
+    )
+    parser.add_argument(
+        "--enable-docker-access",
+        action="store_true",
+        help="Enable Docker socket toolset (overrides ENABLE_DOCKER_ACCESS).",
+    )
+    parser.add_argument(
+        "--disable-docker-access",
+        action="store_true",
+        help="Disable Docker socket toolset even if ENABLE_DOCKER_ACCESS=true.",
     )
     parser.add_argument(
         "--disable-browser",
@@ -192,6 +203,17 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         DEFAULT_MEMORY_PROMPT_MAX_CHARS,
         minimum=0,
     )
+    if args.disable_docker_access:
+        enable_docker_access = False
+    elif args.enable_docker_access:
+        enable_docker_access = True
+    else:
+        enable_docker_access = _parse_bool(
+            os.getenv("ENABLE_DOCKER_ACCESS"),
+            default=False,
+        )
+    docker_compose_project = (os.getenv("DOCKER_COMPOSE_PROJECT") or "").strip() or None
+
     return {
         "AI_MODEL": os.getenv("AI_MODEL"),
         "AI_BASE_URL": os.getenv("AI_BASE_URL"),
@@ -220,6 +242,8 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         "MEMORY_DIR": memory_dir,
         "MEMORY_READONLY": memory_readonly,
         "MEMORY_PROMPT_MAX_CHARS": memory_prompt_max_chars,
+        "ENABLE_DOCKER_ACCESS": enable_docker_access,
+        "DOCKER_COMPOSE_PROJECT": docker_compose_project,
     }
 
 
@@ -260,6 +284,9 @@ def create_agent(config: dict[str, Any]) -> Agent[AgentContext]:
     if config["ENABLE_MEMORY"]:
         toolsets.append(create_memory_toolset(allow_write=not config["MEMORY_READONLY"]))
 
+    if config["ENABLE_DOCKER_ACCESS"]:
+        toolsets.append(create_docker_toolset())
+
     if config["ENABLE_GITHUB_MCP"] and config["GITHUB_TOKEN"]:
         toolsets.append(
             create_github_mcp_toolset(
@@ -289,6 +316,8 @@ def create_agent(config: dict[str, Any]) -> Agent[AgentContext]:
             slug = parse_github_repo_slug(ctx.deps.project_repo_url)
             slug_hint = f" (GitHub: `{slug}`)" if slug else ""
             lines.append(f"- Repozitář projektu (`PROJECT_REPO_URL`): `{ctx.deps.project_repo_url}`{slug_hint}")
+        if ctx.deps.docker_compose_project:
+            lines.append(f"- Docker Compose projekt (`DOCKER_COMPOSE_PROJECT`): `{ctx.deps.docker_compose_project}`")
         if is_running_in_docker():
             lines.append(
                 "- Prostředí: Docker kontejner (pro přístup ke službám běžícím na hostiteli "
@@ -333,6 +362,7 @@ def main() -> None:
         workspace_dir=config["WORKSPACE_DIR"],
         authorization_token=config["GQL_TOKEN"],
         project_repo_url=config["PROJECT_REPO_URL"],
+        docker_compose_project=config["DOCKER_COMPOSE_PROJECT"],
         memory_store=memory_store,
     )
 
@@ -354,6 +384,9 @@ def main() -> None:
     print(f"GQL endpoint: {config['GQL_ENDPOINT'] if executor else 'disabled'}")
     print(
         f"Memory:       {f'{memory_db_path} ({memory_mode})' if memory_store else 'disabled'}"
+    )
+    print(
+        f"Docker:       {'enabled (Docker socket)' if config['ENABLE_DOCKER_ACCESS'] else 'disabled (ENABLE_DOCKER_ACCESS=false)'}"
     )
     print(f"GitHub MCP:   {'enabled' if github_mcp_enabled else 'disabled (GITHUB_TOKEN not set)'}")
     print()

@@ -18,6 +18,21 @@ from toolsets.browser_toolset import (
     _validate_url,
     _validate_wait_until,
 )
+from toolsets.docker_toolset import (
+    _is_protected_container,
+    _parse_docker_labels,
+    _resolve_compose_file,
+    _truncate_tail,
+    _validate_docker_identifier,
+    run_docker_compose_ps,
+    run_docker_compose_rebuild,
+    run_docker_compose_restart,
+    run_docker_container_logs,
+    run_docker_list_containers,
+    run_docker_restart_container,
+    run_docker_start_container,
+    run_docker_stop_container,
+)
 from toolsets.github_mcp import (
     DEFAULT_GITHUB_MCP_TOOLSETS,
     build_github_mcp_headers,
@@ -352,6 +367,7 @@ class TestWorkspaceAndGQLToolsets(unittest.TestCase):
         self.assertEqual(ctx.subgraph_name, DEFAULT_SUBGRAPH_NAME)
         self.assertTrue(ctx.workspace_dir.is_absolute())
         self.assertIsNone(ctx.project_repo_url)
+        self.assertIsNone(ctx.docker_compose_project)
         self.assertIsNone(ctx.memory_store)
 
 
@@ -731,6 +747,164 @@ class TestTaskToolset(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             result = _load_plan(Path(tmpdir))
             self.assertIsNone(result)
+
+
+class TestDockerToolset(unittest.TestCase):
+    def test_validate_docker_identifier_and_labels_and_protection(self) -> None:
+        self.assertEqual(_validate_docker_identifier("gql_events-app-1"), "gql_events-app-1")
+        for bad in ("--all", "-f", "bad name", "a;rm -rf /", "", "../escape"):
+            with self.assertRaises(ValueError):
+                _validate_docker_identifier(bad)
+
+        labels = _parse_docker_labels(
+            "com.docker.compose.project=my_stack,com.docker.compose.service=gql_api,foo=bar"
+        )
+        self.assertEqual(labels["com.docker.compose.project"], "my_stack")
+        self.assertEqual(labels["com.docker.compose.service"], "gql_api")
+
+        protected = {"gql-ai-agent", "eae3ef5db445"}
+        self.assertTrue(_is_protected_container("gql-ai-agent", protected))
+        self.assertTrue(_is_protected_container("eae3ef5db4459999", protected))
+        self.assertFalse(_is_protected_container("my_stack-api-1", protected))
+
+        tail = _truncate_tail("0123456789", 4)
+        self.assertTrue(tail.endswith("6789"))
+        self.assertIn("truncated earlier 6 chars", tail)
+
+    def test_resolve_compose_file_auto_and_blocks_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(FileNotFoundError):
+                _resolve_compose_file(root)
+
+            compose = root / "docker-compose.yml"
+            compose.write_text("services: {}\n", encoding="utf-8")
+            self.assertEqual(_resolve_compose_file(root), compose.resolve())
+
+            with self.assertRaises(ValueError):
+                _resolve_compose_file(root, "../outside.yml")
+
+    def test_docker_runners_and_self_protection(self) -> None:
+        recorded: list[tuple[list[str], Path | None, float]] = []
+
+        async def fake_runner(
+            args: list[str],
+            cwd: Path | None,
+            timeout: float,
+        ) -> dict[str, Any]:
+            recorded.append((args, cwd, timeout))
+            if args[:2] == ["ps", "-a"]:
+                line = json.dumps(
+                    {
+                        "ID": "abc123456789",
+                        "Names": "demo_stack-api-1",
+                        "Image": "demo/api:latest",
+                        "State": "running",
+                        "Status": "Up 2 minutes",
+                        "Ports": "0.0.0.0:33008->8000/tcp",
+                        "Labels": "com.docker.compose.project=demo_stack,com.docker.compose.service=api",
+                    }
+                )
+                return {"ok": True, "returncode": 0, "stdout": line, "stderr": ""}
+            if args[0] == "logs":
+                return {"ok": True, "returncode": 0, "stdout": "line1\nline2", "stderr": ""}
+            return {"ok": True, "returncode": 0, "stdout": "done", "stderr": ""}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            deps = AgentContext(
+                subgraph_name="gql_events",
+                workspace_dir=root,
+                docker_compose_project="demo_stack",
+            )
+
+            listed = json.loads(asyncio.run(run_docker_list_containers(deps, runner=fake_runner)))
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["compose_project"], "demo_stack")
+            self.assertEqual(listed[0]["compose_service"], "api")
+
+            logs = asyncio.run(
+                run_docker_container_logs(deps, container="demo_stack-api-1", tail=50, since="5m", runner=fake_runner)
+            )
+            self.assertIn("line2", logs)
+            self.assertEqual(recorded[-1][0], ["logs", "--tail", "50", "--since", "5m", "demo_stack-api-1"])
+
+            started = json.loads(
+                asyncio.run(run_docker_start_container(deps, container="demo_stack-api-1", runner=fake_runner))
+            )
+            self.assertTrue(started["ok"])
+            self.assertEqual(recorded[-1][0], ["start", "demo_stack-api-1"])
+
+            # Protected container refuses stop & restart without invoking runner
+            blocked_stop = asyncio.run(
+                run_docker_stop_container(
+                    deps,
+                    container="gql-ai-agent",
+                    protected_containers={"gql-ai-agent"},
+                    runner=fake_runner,
+                )
+            )
+            self.assertIn("Refusing to stop protected", blocked_stop)
+            blocked_restart = asyncio.run(
+                run_docker_restart_container(
+                    deps,
+                    container="gql-ai-agent",
+                    protected_containers={"gql-ai-agent"},
+                    runner=fake_runner,
+                )
+            )
+            self.assertIn("Refusing to restart protected", blocked_restart)
+
+            restarted = json.loads(
+                asyncio.run(
+                    run_docker_restart_container(
+                        deps,
+                        container="demo_stack-api-1",
+                        protected_containers={"gql-ai-agent"},
+                        runner=fake_runner,
+                    )
+                )
+            )
+            self.assertTrue(restarted["ok"])
+            self.assertEqual(recorded[-1][0], ["restart", "-t", "15", "demo_stack-api-1"])
+
+            ps_out = json.loads(asyncio.run(run_docker_compose_ps(deps, runner=fake_runner)))
+            self.assertTrue(ps_out["ok"])
+            self.assertIn("-p", recorded[-1][0])
+            self.assertIn("demo_stack", recorded[-1][0])
+
+            comp_restart = json.loads(
+                asyncio.run(run_docker_compose_restart(deps, services=["api"], runner=fake_runner))
+            )
+            self.assertTrue(comp_restart["ok"])
+            self.assertEqual(recorded[-1][0][-2:], ["restart", "api"])
+
+            # Default rebuild uses up -d --build --force-recreate
+            rebuild = json.loads(
+                asyncio.run(run_docker_compose_rebuild(deps, services=["api"], runner=fake_runner))
+            )
+            self.assertTrue(rebuild["ok"])
+            self.assertEqual(
+                recorded[-1][0][-5:],
+                ["up", "-d", "--build", "--force-recreate", "api"],
+            )
+
+            # Rebuild with no_cache=True runs build --no-cache then up -d --force-recreate
+            rebuild_nc = json.loads(
+                asyncio.run(
+                    run_docker_compose_rebuild(
+                        deps,
+                        services=["api"],
+                        no_cache=True,
+                        recreate=True,
+                        runner=fake_runner,
+                    )
+                )
+            )
+            self.assertTrue(rebuild_nc["ok"])
+            self.assertEqual(recorded[-2][0][-3:], ["build", "--no-cache", "api"])
+            self.assertEqual(recorded[-1][0][-4:], ["up", "-d", "--force-recreate", "api"])
 
 
 if __name__ == "__main__":
