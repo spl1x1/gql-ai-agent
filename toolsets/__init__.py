@@ -5,6 +5,7 @@ from typing import Any
 __all__ = [
     "SQLiteMemoryStore",
     "create_browser_toolset",
+    "create_git_toolset",
     "create_gql_toolset",
     "create_github_mcp_toolset",
     "create_memory_toolset",
@@ -39,6 +40,10 @@ def __getattr__(name: str) -> Any:
         from .repo_toolset import create_repo_toolset
 
         return create_repo_toolset
+    if name == "create_git_toolset":
+        from .git_toolset import create_git_toolset
+
+        return create_git_toolset
     if name == "create_shell_toolset":
         from .shell_toolset import create_shell_toolset
 

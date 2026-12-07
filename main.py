@@ -20,6 +20,7 @@ from context import (
 from toolsets import (
     SQLiteMemoryStore,
     create_browser_toolset,
+    create_git_toolset,
     create_github_mcp_toolset,
     create_gql_toolset,
     create_memory_toolset,
@@ -118,6 +119,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable structured task planning toolset.",
     )
+    parser.add_argument(
+        "--disable-git",
+        action="store_true",
+        help="Disable structured git toolset.",
+    )
     return parser.parse_args()
 
 
@@ -154,6 +160,10 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
     workspace_readonly = args.workspace_readonly or _parse_bool(
         os.getenv("WORKSPACE_READONLY"),
         default=False,
+    )
+    enable_git = (not args.disable_git) and _parse_bool(
+        os.getenv("ENABLE_GIT"),
+        default=True,
     )
     enable_shell = (not args.disable_shell) and _parse_bool(
         os.getenv("ENABLE_SHELL"),
@@ -202,6 +212,7 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         "INSTRUCTIONS_FILE": args.instructions,
         "ENABLE_BROWSER": enable_browser,
         "ENABLE_GQL": not args.disable_gql,
+        "ENABLE_GIT": enable_git,
         "ENABLE_SHELL": enable_shell,
         "ENABLE_TASKS": enable_tasks,
         "ENABLE_GITHUB_MCP": not args.disable_github_mcp,
@@ -230,6 +241,9 @@ def create_agent(config: dict[str, Any]) -> Agent[AgentContext]:
 
     allow_write = not config["WORKSPACE_READONLY"]
     toolsets: list[Any] = [create_repo_toolset(allow_write=allow_write)]
+
+    if config["ENABLE_GIT"]:
+        toolsets.append(create_git_toolset())
 
     if config["ENABLE_SHELL"]:
         toolsets.append(create_shell_toolset())
@@ -333,6 +347,7 @@ def main() -> None:
     print(f"Workspace:    {config['WORKSPACE_DIR']} ({workspace_mode})")
     print(f"Subgraph:     {config['SUBGRAPH_NAME']}")
     print(f"Project repo: {config['PROJECT_REPO_URL'] or '(not set)'}")
+    print(f"Git toolset:  {'enabled' if config['ENABLE_GIT'] else 'disabled'}")
     print(f"Shell:        {'enabled' if config['ENABLE_SHELL'] else 'disabled'}")
     print(f"Tasks:        {'enabled' if config['ENABLE_TASKS'] else 'disabled'}")
     print(f"Browser:      {'enabled (Playwright Chromium)' if config['ENABLE_BROWSER'] else 'disabled'}")

@@ -652,13 +652,13 @@ class TestShellToolset(unittest.IsolatedAsyncioTestCase):
             workspace = Path(tmpdir)
             result = await run_shell_command(workspace, "echo hello")
             self.assertIn("hello", result)
-            self.assertIn("[exit 0]", result)
+            self.assertIn("[exit 0 |", result)
 
     async def test_run_command_with_exit_code(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             workspace = Path(tmpdir)
             result = await run_shell_command(workspace, "exit 1")
-            self.assertIn("[exit 1]", result)
+            self.assertIn("[exit 1 |", result)
 
     async def test_run_command_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

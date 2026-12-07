@@ -545,6 +545,68 @@ async def run_execute_graphql_query(
     return await _run_gql(deps, query, variables=variables)
 
 
+async def run_check_subgraph_health(deps: AgentContext) -> str:
+    """Ping the subgraph, fetch SDL, and return a structured health report."""
+    report: dict[str, Any] = {
+        "subgraph": deps.subgraph_name,
+        "endpoint": "configured" if deps.executor else "not configured",
+    }
+
+    if deps.executor is None:
+        report["status"] = "error"
+        report["detail"] = "No GQL_ENDPOINT configured."
+        return json.dumps(report, indent=2)
+
+    # 1. Ping via introspection
+    try:
+        res = await _execute_raw(deps, _ROOT_OPERATIONS_QUERY)
+    except Exception as exc:
+        report["status"] = "unreachable"
+        report["detail"] = str(exc)
+        return json.dumps(report, indent=2)
+
+    if res.get("errors"):
+        report["status"] = "error"
+        report["detail"] = res["errors"]
+        return json.dumps(report, indent=2)
+
+    schema_data = (res.get("data") or {}).get("__schema") or {}
+    query_fields = (schema_data.get("queryType") or {}).get("fields") or []
+    mutation_fields = (schema_data.get("mutationType") or {}).get("fields") or []
+
+    public_queries = [f["name"] for f in query_fields if not f["name"].startswith("_")]
+    public_mutations = [f["name"] for f in mutation_fields if not f["name"].startswith("_")]
+    entities = _group_gql_evolution_entities(query_fields, mutation_fields)
+
+    entity_summary: list[dict[str, Any]] = []
+    for entity, ops in entities.items():
+        completeness = []
+        for op in ("page", "by_id", "insert", "update", "delete"):
+            completeness.append("+" if op in ops else "-")
+        entity_summary.append({
+            "entity": entity,
+            "ops": ops,
+            "crud": "".join(completeness),
+        })
+
+    # 2. Try fetching SDL
+    sdl_ok = False
+    try:
+        sdl_res = await _execute_raw(deps, "query { _service { sdl } }")
+        sdl_ok = bool(((sdl_res.get("data") or {}).get("_service") or {}).get("sdl"))
+    except Exception:
+        pass
+
+    report["status"] = "ok"
+    report["federation_sdl"] = "available" if sdl_ok else "unavailable"
+    report["query_count"] = len(public_queries)
+    report["mutation_count"] = len(public_mutations)
+    report["entities_detected"] = len(entity_summary)
+    report["entities"] = entity_summary
+
+    return json.dumps(report, ensure_ascii=False, indent=2)
+
+
 async def _introspect_mutation_field(
     deps: AgentContext,
     field_name: str,
@@ -782,6 +844,22 @@ def create_gql_toolset() -> FunctionToolset[AgentContext]:
     dynamically from the connected GraphQL endpoint instead of hardcoding domain models.
     """
     toolset = FunctionToolset[AgentContext]()
+
+    @toolset.tool
+    async def check_subgraph_health(ctx: RunContext[AgentContext]) -> str:
+        """
+        Ping the connected GraphQL subgraph and return a structured health report.
+
+        Checks:
+        - Whether the endpoint is reachable via introspection
+        - Total query and mutation counts
+        - Which gql_evolution entities are detected and their CRUD completeness
+          (crud field: +/- for page, by_id, insert, update, delete)
+        - Whether the Apollo Federation SDL (_service { sdl }) is available
+
+        Run this first when connecting to a new subgraph or after a server restart.
+        """
+        return await run_check_subgraph_health(ctx.deps)
 
     @toolset.tool
     async def list_graphql_operations(

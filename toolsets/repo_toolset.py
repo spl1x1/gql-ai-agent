@@ -251,12 +251,14 @@ def create_repo_toolset(allow_write: bool = True) -> FunctionToolset[AgentContex
         context_lines: int = 0,
         max_matches: int = 60,
         ignore_case: bool = True,
+        multiline: bool = False,
+        dotall: bool = False,
     ) -> str:
         """
         Search file contents in the workspace using a regular expression pattern.
 
         More powerful than search_workspace: supports full regex, file type filtering,
-        and context lines (lines before/after each match).
+        context lines, and multiline/dotall modes for matching across line boundaries.
 
         Args:
             pattern: Python regular expression to match against file contents.
@@ -265,12 +267,20 @@ def create_repo_toolset(allow_write: bool = True) -> FunctionToolset[AgentContex
             context_lines: Number of lines to show before and after each match.
             max_matches: Maximum number of match results to return.
             ignore_case: Whether the regex is case-insensitive (default True).
+            multiline: Enable re.MULTILINE so ^ and $ match at line boundaries.
+            dotall: Enable re.DOTALL so . matches newlines (useful for multi-line class/function patterns).
         """
         if not pattern:
             return "Pattern must not be empty."
 
         try:
-            flags = re.IGNORECASE if ignore_case else 0
+            flags = 0
+            if ignore_case:
+                flags |= re.IGNORECASE
+            if multiline:
+                flags |= re.MULTILINE
+            if dotall:
+                flags |= re.DOTALL
             regex = re.compile(pattern, flags)
         except re.error as exc:
             return f"Invalid regex: {exc}"
@@ -357,6 +367,75 @@ def create_repo_toolset(allow_write: bool = True) -> FunctionToolset[AgentContex
                     break
 
         return "\n".join(results) if results else f"No files matching '{name_pattern}'."
+
+    @toolset.tool
+    async def show_workspace_diff(
+        ctx: RunContext[AgentContext],
+        relative_path: str | None = None,
+        staged: bool = False,
+        max_lines: int = 300,
+    ) -> str:
+        """
+        Show the git diff for the workspace or a specific file.
+
+        Useful for reviewing changes before committing or verifying that an edit
+        produced the expected result.
+
+        Args:
+            relative_path: Optional file path relative to workspace root to diff.
+                           Omit to diff the entire working tree.
+            staged: Show staged (--cached) diff instead of unstaged changes.
+            max_lines: Maximum number of diff lines to return.
+        """
+        import asyncio as _asyncio
+        import sys as _sys
+
+        root = ctx.deps.workspace_dir.resolve()
+        cmd = ["git", "diff"]
+        if staged:
+            cmd.append("--cached")
+        if relative_path:
+            try:
+                target = _resolve_within_workspace(root, relative_path)
+                cmd += ["--", str(target)]
+            except ValueError as exc:
+                return str(exc)
+
+        try:
+            if _sys.platform == "win32":
+                proc = await _asyncio.create_subprocess_shell(
+                    " ".join(cmd),
+                    stdout=_asyncio.subprocess.PIPE,
+                    stderr=_asyncio.subprocess.PIPE,
+                    cwd=str(root),
+                )
+            else:
+                proc = await _asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=_asyncio.subprocess.PIPE,
+                    stderr=_asyncio.subprocess.PIPE,
+                    cwd=str(root),
+                )
+            raw_out, raw_err = await _asyncio.wait_for(proc.communicate(), timeout=15)
+        except _asyncio.TimeoutError:
+            return "git diff timed out."
+        except FileNotFoundError:
+            return "git not found — is it installed and on PATH?"
+
+        stderr = raw_err.decode("utf-8", errors="replace").strip() if raw_err else ""
+        output = raw_out.decode("utf-8", errors="replace") if raw_out else ""
+
+        if proc.returncode != 0 and not output:
+            return f"git diff failed (exit {proc.returncode}): {stderr}"
+        if not output.strip():
+            return "No changes." + (f" (staged={staged})" if staged else "")
+
+        lines = output.splitlines()
+        if len(lines) > max_lines:
+            truncated = len(lines) - max_lines
+            lines = lines[:max_lines]
+            lines.append(f"... [{truncated} more lines truncated]")
+        return "\n".join(lines)
 
     if allow_write:
 
