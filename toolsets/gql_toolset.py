@@ -545,6 +545,235 @@ async def run_execute_graphql_query(
     return await _run_gql(deps, query, variables=variables)
 
 
+async def _introspect_mutation_field(
+    deps: AgentContext,
+    field_name: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Look up a root Mutation field definition via __schema introspection."""
+    res = await _execute_raw(deps, _ROOT_OPERATIONS_QUERY)
+    if res.get("errors"):
+        return None, _format_gql_response(res)
+    mutation_fields = (
+        ((res.get("data") or {}).get("__schema") or {}).get("mutationType") or {}
+    ).get("fields") or []
+    for field in mutation_fields:
+        if field.get("name") == field_name:
+            return field, None
+    available = [f["name"] for f in mutation_fields if not f["name"].startswith("_")]
+    return None, (
+        f"Mutation field '{field_name}' not found on connected subgraph. "
+        f"Available mutations: {available}"
+    )
+
+
+async def _get_input_type_fields(
+    deps: AgentContext,
+    type_name: str,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Return inputFields of an InputObject type."""
+    res = await _execute_raw(deps, _DESCRIBE_TYPE_QUERY, {"name": type_name})
+    if res.get("errors"):
+        return [], _format_gql_response(res)
+    type_info = (res.get("data") or {}).get("__type")
+    if not type_info:
+        return [], f"GraphQL type '{type_name}' not found."
+    return type_info.get("inputFields") or [], None
+
+
+def _build_union_fragments(
+    return_type_ref: dict[str, Any] | None,
+    success_fields: list[str],
+) -> str:
+    """Build inline fragment selection for a mutation union return type."""
+    _, union_name = _unwrap_named_type(return_type_ref)
+    if not union_name:
+        return "\n".join(success_fields) if success_fields else "id"
+    # Heuristic: success type does not contain "Error", error type does
+    # We'll emit both success fields + standard error fields
+    field_sel = "\n    ".join(success_fields) if success_fields else "id\nlastchange"
+    return (
+        f"__typename\n"
+        f"... on {union_name.replace('InsertError', '').replace('UpdateError', '').replace('DeleteError', '')} {{\n"
+        f"    {field_sel}\n"
+        f"}}\n"
+        f"... on {union_name} {{\n"
+        f"    msg\n"
+        f"    code\n"
+        f"    location\n"
+        f"}}"
+    )
+
+
+async def run_entity_insert(
+    deps: AgentContext,
+    insert_field: str,
+    input_json: str,
+    fields: list[str] | None = None,
+) -> str:
+    try:
+        safe_field = _validate_gql_name(insert_field, label="mutation field")
+        input_obj = _parse_json_object(input_json, "input_json")
+        if input_obj is None:
+            return "input_json must not be empty."
+
+        field_def, err = await _introspect_mutation_field(deps, safe_field)
+        if err or field_def is None:
+            return err or f"Could not inspect mutation field '{safe_field}'."
+
+        args = field_def.get("args") or []
+        # Find the main input argument (first InputObject arg)
+        input_arg = next(
+            (a for a in args if _unwrap_named_type(a.get("type"))[0] == "INPUT_OBJECT"),
+            args[0] if args else None,
+        )
+        if input_arg is None:
+            return f"Mutation '{safe_field}' has no input argument."
+
+        arg_name = input_arg["name"]
+        _, input_type_name = _unwrap_named_type(input_arg.get("type"))
+        arg_type_str = _format_type_ref(input_arg.get("type"))
+
+        # Introspect return type for field selection
+        return_type_ref = field_def.get("type")
+        _, union_or_entity = _unwrap_named_type(return_type_ref)
+
+        if fields:
+            selected = [_validate_gql_name(f) for f in fields]
+        elif union_or_entity:
+            type_res = await _execute_raw(deps, _DESCRIBE_TYPE_QUERY, {"name": union_or_entity})
+            if type_res.get("errors"):
+                selected = ["id", "lastchange"]
+            else:
+                type_info = (type_res.get("data") or {}).get("__type")
+                if type_info and type_info.get("kind") == "UNION":
+                    # Get fields from the first non-error possible type
+                    possible = type_info.get("possibleTypes") or []
+                    success_type = next((t for t in possible if "Error" not in (t.get("name") or "")), None)
+                    if success_type:
+                        st_res = await _execute_raw(deps, _DESCRIBE_TYPE_QUERY, {"name": success_type["name"]})
+                        st_info = (st_res.get("data") or {}).get("__type")
+                        selected = _select_scalar_fields(st_info) or ["id", "lastchange"]
+                    else:
+                        selected = ["id", "lastchange"]
+                else:
+                    selected = _select_scalar_fields(type_info) or ["id", "lastchange"]
+        else:
+            selected = ["id", "lastchange"]
+
+        field_sel = "\n    ".join(selected)
+        _, union_or_entity_name = _unwrap_named_type(return_type_ref)
+        # Try to build union fragments if return type is UNION
+        return_kind, _ = _unwrap_named_type(return_type_ref)
+        if union_or_entity_name:
+            rtype_res = await _execute_raw(deps, _DESCRIBE_TYPE_QUERY, {"name": union_or_entity_name})
+            rtype_info = (rtype_res.get("data") or {}).get("__type")
+            if rtype_info and rtype_info.get("kind") == "UNION":
+                possible = rtype_info.get("possibleTypes") or []
+                success_type = next((t for t in possible if "Error" not in (t.get("name") or "")), None)
+                error_type = next((t for t in possible if "Error" in (t.get("name") or "")), None)
+                fragments = ""
+                if success_type:
+                    fragments += f"... on {success_type['name']} {{\n    {field_sel}\n  }}\n  "
+                if error_type:
+                    fragments += f"... on {error_type['name']} {{\n    msg\n    code\n    location\n  }}"
+                selection_body = f"__typename\n  {fragments}"
+            else:
+                selection_body = field_sel
+        else:
+            selection_body = field_sel
+
+        mutation = (
+            f"mutation DynamicInsert(${arg_name}: {arg_type_str}) {{\n"
+            f"  {safe_field}({arg_name}: ${arg_name}) {{\n"
+            f"    {selection_body}\n"
+            f"  }}\n"
+            f"}}"
+        )
+        return await _run_gql(deps, mutation, {arg_name: input_obj}, field_name=safe_field)
+    except (ValueError, RuntimeError) as exc:
+        return str(exc)
+
+
+async def run_entity_update(
+    deps: AgentContext,
+    update_field: str,
+    input_json: str,
+    fields: list[str] | None = None,
+) -> str:
+    return await run_entity_insert(deps, update_field, input_json, fields=fields)
+
+
+async def run_entity_delete(
+    deps: AgentContext,
+    delete_field: str,
+    id: str,
+    lastchange: str,
+    fields: list[str] | None = None,
+) -> str:
+    try:
+        safe_field = _validate_gql_name(delete_field, label="mutation field")
+        field_def, err = await _introspect_mutation_field(deps, safe_field)
+        if err or field_def is None:
+            return err or f"Could not inspect mutation field '{safe_field}'."
+
+        args = field_def.get("args") or []
+        input_arg = next(
+            (a for a in args if _unwrap_named_type(a.get("type"))[0] == "INPUT_OBJECT"),
+            args[0] if args else None,
+        )
+        if input_arg is None:
+            return f"Mutation '{safe_field}' has no input argument."
+
+        arg_name = input_arg["name"]
+        arg_type_str = _format_type_ref(input_arg.get("type"))
+
+        return_type_ref = field_def.get("type")
+        _, union_name = _unwrap_named_type(return_type_ref)
+        if union_name:
+            rtype_res = await _execute_raw(deps, _DESCRIBE_TYPE_QUERY, {"name": union_name})
+            rtype_info = (rtype_res.get("data") or {}).get("__type")
+            if rtype_info and rtype_info.get("kind") == "UNION":
+                possible = rtype_info.get("possibleTypes") or []
+                error_type = next((t for t in possible if "Error" in (t.get("name") or "")), None)
+                if error_type:
+                    selection_body = (
+                        f"__typename\n"
+                        f"  ... on {error_type['name']} {{\n"
+                        f"    msg\n    code\n    location\n"
+                        f"  }}"
+                    )
+                else:
+                    selection_body = "__typename"
+                mutation = (
+                    f"mutation DynamicDelete(${arg_name}: {arg_type_str}) {{\n"
+                    f"  {safe_field}({arg_name}: ${arg_name}) {{\n"
+                    f"    {selection_body}\n"
+                    f"  }}\n"
+                    f"}}"
+                )
+            else:
+                mutation = (
+                    f"mutation DynamicDelete(${arg_name}: {arg_type_str}) {{\n"
+                    f"  {safe_field}({arg_name}: ${arg_name})\n"
+                    f"}}"
+                )
+        else:
+            mutation = (
+                f"mutation DynamicDelete(${arg_name}: {arg_type_str}) {{\n"
+                f"  {safe_field}({arg_name}: ${arg_name})\n"
+                f"}}"
+            )
+
+        return await _run_gql(
+            deps,
+            mutation,
+            {arg_name: {"id": id, "lastchange": lastchange}},
+            field_name=safe_field,
+        )
+    except (ValueError, RuntimeError) as exc:
+        return str(exc)
+
+
 def create_gql_toolset() -> FunctionToolset[AgentContext]:
     """
     Generic, schema-driven GraphQL toolset designed for any hrbolek/gql_evolution-based subgraph.
@@ -684,6 +913,86 @@ def create_gql_toolset() -> FunctionToolset[AgentContext]:
             ctx.deps,
             query=query,
             variables_json=variables_json,
+        )
+
+    @toolset.tool
+    async def insert_entity(
+        ctx: RunContext[AgentContext],
+        insert_field: str,
+        input_json: str,
+        fields: list[str] | None = None,
+    ) -> str:
+        """
+        Create a new entity using any gql_evolution `*Insert` mutation dynamically.
+
+        Introspects the mutation's input type and return union type automatically.
+        Returns the created entity's scalar fields (or error details on failure).
+
+        Before calling, use `describe_graphql_type` on the `*InsertGQLModel` input type
+        to know which fields are available and required.
+
+        Args:
+            insert_field: Exact mutation field name, e.g. 'eventInsert', 'personalDataInsert'.
+            input_json: JSON object with the input fields matching the InsertGQLModel type.
+            fields: Optional list of scalar fields to return; auto-detected from schema if omitted.
+        """
+        return await run_entity_insert(
+            ctx.deps,
+            insert_field=insert_field,
+            input_json=input_json,
+            fields=fields,
+        )
+
+    @toolset.tool
+    async def update_entity(
+        ctx: RunContext[AgentContext],
+        update_field: str,
+        input_json: str,
+        fields: list[str] | None = None,
+    ) -> str:
+        """
+        Update an existing entity using any gql_evolution `*Update` mutation dynamically.
+
+        input_json must include the entity's `id` and current `lastchange` timestamp
+        (optimistic concurrency lock — fetch it first via `get_entity_by_id`).
+        Only fields explicitly included in input_json are changed; omitted fields stay unchanged.
+
+        Args:
+            update_field: Exact mutation field name, e.g. 'eventUpdate', 'educationUpdate'.
+            input_json: JSON object with `id`, `lastchange`, and the fields to update.
+            fields: Optional list of scalar fields to return; auto-detected if omitted.
+        """
+        return await run_entity_update(
+            ctx.deps,
+            update_field=update_field,
+            input_json=input_json,
+            fields=fields,
+        )
+
+    @toolset.tool
+    async def delete_entity(
+        ctx: RunContext[AgentContext],
+        delete_field: str,
+        id: str,
+        lastchange: str,
+    ) -> str:
+        """
+        Delete an entity using any gql_evolution `*Delete` mutation dynamically.
+
+        Requires the entity's current `lastchange` timestamp (optimistic concurrency lock).
+        Fetch it first via `get_entity_by_id` if you don't have it.
+        Returns null on success, or error details on failure.
+
+        Args:
+            delete_field: Exact mutation field name, e.g. 'eventDelete', 'educationDelete'.
+            id: UUID string of the entity to delete.
+            lastchange: Current `lastchange` ISO datetime string of the entity.
+        """
+        return await run_entity_delete(
+            ctx.deps,
+            delete_field=delete_field,
+            id=id,
+            lastchange=lastchange,
         )
 
     return toolset

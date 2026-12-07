@@ -51,6 +51,13 @@ from toolsets.repo_toolset import (
     edit_file_in_workspace,
     write_file_in_workspace,
 )
+from toolsets.shell_toolset import run_shell_command
+from toolsets.task_toolset import (
+    AgentPlan,
+    TaskStep,
+    _load_plan,
+    _save_plan,
+)
 
 
 def _build_fake_gql_evolution_executor():
@@ -637,6 +644,93 @@ class TestSQLiteMemoryToolset(unittest.TestCase):
             self.assertIn("No memories stored", asyncio.run(run_memory_list(deps)))
         finally:
             store.close()
+
+
+class TestShellToolset(unittest.IsolatedAsyncioTestCase):
+    async def test_run_simple_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workspace = Path(tmpdir)
+            result = await run_shell_command(workspace, "echo hello")
+            self.assertIn("hello", result)
+            self.assertIn("[exit 0]", result)
+
+    async def test_run_command_with_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workspace = Path(tmpdir)
+            result = await run_shell_command(workspace, "exit 1")
+            self.assertIn("[exit 1]", result)
+
+    async def test_run_command_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workspace = Path(tmpdir)
+            result = await run_shell_command(workspace, "sleep 10", timeout_seconds=1)
+            self.assertIn("timed out", result.lower())
+
+    async def test_run_command_cwd_escape_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workspace = Path(tmpdir)
+            result = await run_shell_command(workspace, "echo x", cwd_subpath="../..")
+            self.assertIn("Error", result)
+
+    async def test_run_command_cwd_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workspace = Path(tmpdir)
+            result = await run_shell_command(workspace, "echo x", cwd_subpath="nonexistent")
+            self.assertIn("Error", result)
+
+
+class TestTaskToolset(unittest.TestCase):
+    def _make_plan(self) -> AgentPlan:
+        return AgentPlan(
+            title="Test plan",
+            created_at="2026-01-01T00:00:00+00:00",
+            steps=[
+                TaskStep(index=1, description="Step one"),
+                TaskStep(index=2, description="Step two"),
+                TaskStep(index=3, description="Step three"),
+            ],
+        )
+
+    def test_plan_render_all_pending(self) -> None:
+        plan = self._make_plan()
+        rendered = plan.render()
+        self.assertIn("Test plan", rendered)
+        self.assertIn("[ ] Step one", rendered)
+        self.assertIn("Progress: 0/3", rendered)
+
+    def test_plan_render_progress(self) -> None:
+        plan = self._make_plan()
+        plan.steps[0].status = "done"
+        plan.steps[1].status = "in_progress"
+        rendered = plan.render()
+        self.assertIn("[✓]", rendered)
+        self.assertIn("[→]", rendered)
+        self.assertIn("Progress: 1/3", rendered)
+
+    def test_plan_serialization_roundtrip(self) -> None:
+        plan = self._make_plan()
+        plan.steps[0].status = "done"
+        plan.steps[0].notes = "Completed successfully"
+        restored = AgentPlan.from_dict(plan.to_dict())
+        self.assertEqual(restored.title, plan.title)
+        self.assertEqual(len(restored.steps), 3)
+        self.assertEqual(restored.steps[0].status, "done")
+        self.assertEqual(restored.steps[0].notes, "Completed successfully")
+
+    def test_plan_save_and_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workspace = Path(tmpdir)
+            plan = self._make_plan()
+            _save_plan(workspace, plan)
+            loaded = _load_plan(workspace)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded.title, "Test plan")
+            self.assertEqual(len(loaded.steps), 3)
+
+    def test_load_missing_plan_returns_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = _load_plan(Path(tmpdir))
+            self.assertIsNone(result)
 
 
 if __name__ == "__main__":

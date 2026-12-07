@@ -24,6 +24,8 @@ from toolsets import (
     create_gql_toolset,
     create_memory_toolset,
     create_repo_toolset,
+    create_shell_toolset,
+    create_task_toolset,
 )
 from toolsets.github_mcp import (
     DEFAULT_GITHUB_MCP_TOOLSETS,
@@ -106,6 +108,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable GraphQL toolset.",
     )
+    parser.add_argument(
+        "--disable-shell",
+        action="store_true",
+        help="Disable shell command execution toolset.",
+    )
+    parser.add_argument(
+        "--disable-tasks",
+        action="store_true",
+        help="Disable structured task planning toolset.",
+    )
     return parser.parse_args()
 
 
@@ -142,6 +154,14 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
     workspace_readonly = args.workspace_readonly or _parse_bool(
         os.getenv("WORKSPACE_READONLY"),
         default=False,
+    )
+    enable_shell = (not args.disable_shell) and _parse_bool(
+        os.getenv("ENABLE_SHELL"),
+        default=True,
+    )
+    enable_tasks = (not args.disable_tasks) and _parse_bool(
+        os.getenv("ENABLE_TASKS"),
+        default=True,
     )
     enable_browser = (not args.disable_browser) and _parse_bool(
         os.getenv("ENABLE_BROWSER"),
@@ -182,6 +202,8 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         "INSTRUCTIONS_FILE": args.instructions,
         "ENABLE_BROWSER": enable_browser,
         "ENABLE_GQL": not args.disable_gql,
+        "ENABLE_SHELL": enable_shell,
+        "ENABLE_TASKS": enable_tasks,
         "ENABLE_GITHUB_MCP": not args.disable_github_mcp,
         "ENABLE_MEMORY": enable_memory,
         "MEMORY_DIR": memory_dir,
@@ -208,6 +230,12 @@ def create_agent(config: dict[str, Any]) -> Agent[AgentContext]:
 
     allow_write = not config["WORKSPACE_READONLY"]
     toolsets: list[Any] = [create_repo_toolset(allow_write=allow_write)]
+
+    if config["ENABLE_SHELL"]:
+        toolsets.append(create_shell_toolset())
+
+    if config["ENABLE_TASKS"]:
+        toolsets.append(create_task_toolset())
 
     if config["ENABLE_BROWSER"]:
         toolsets.append(create_browser_toolset(allow_screenshots=allow_write))
@@ -305,6 +333,8 @@ def main() -> None:
     print(f"Workspace:    {config['WORKSPACE_DIR']} ({workspace_mode})")
     print(f"Subgraph:     {config['SUBGRAPH_NAME']}")
     print(f"Project repo: {config['PROJECT_REPO_URL'] or '(not set)'}")
+    print(f"Shell:        {'enabled' if config['ENABLE_SHELL'] else 'disabled'}")
+    print(f"Tasks:        {'enabled' if config['ENABLE_TASKS'] else 'disabled'}")
     print(f"Browser:      {'enabled (Playwright Chromium)' if config['ENABLE_BROWSER'] else 'disabled'}")
     print(f"GQL endpoint: {config['GQL_ENDPOINT'] if executor else 'disabled'}")
     print(

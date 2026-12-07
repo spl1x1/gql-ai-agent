@@ -9,6 +9,8 @@ __all__ = [
     "create_github_mcp_toolset",
     "create_memory_toolset",
     "create_repo_toolset",
+    "create_shell_toolset",
+    "create_task_toolset",
 ]
 
 
@@ -37,4 +39,12 @@ def __getattr__(name: str) -> Any:
         from .repo_toolset import create_repo_toolset
 
         return create_repo_toolset
+    if name == "create_shell_toolset":
+        from .shell_toolset import create_shell_toolset
+
+        return create_shell_toolset
+    if name == "create_task_toolset":
+        from .task_toolset import create_task_toolset
+
+        return create_task_toolset
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import fnmatch
+import re
 from pathlib import Path
 from typing import Any
 
@@ -239,6 +241,122 @@ def create_repo_toolset(allow_write: bool = True) -> FunctionToolset[AgentContex
                         return "\n".join(matches)
 
         return "\n".join(matches) if matches else f"No matches for '{query}'."
+
+    @toolset.tool
+    async def grep_workspace(
+        ctx: RunContext[AgentContext],
+        pattern: str,
+        subpath: str = ".",
+        file_glob: str | None = None,
+        context_lines: int = 0,
+        max_matches: int = 60,
+        ignore_case: bool = True,
+    ) -> str:
+        """
+        Search file contents in the workspace using a regular expression pattern.
+
+        More powerful than search_workspace: supports full regex, file type filtering,
+        and context lines (lines before/after each match).
+
+        Args:
+            pattern: Python regular expression to match against file contents.
+            subpath: Relative directory to search in.
+            file_glob: Optional glob to restrict file types, e.g. "*.py", "*.md".
+            context_lines: Number of lines to show before and after each match.
+            max_matches: Maximum number of match results to return.
+            ignore_case: Whether the regex is case-insensitive (default True).
+        """
+        if not pattern:
+            return "Pattern must not be empty."
+
+        try:
+            flags = re.IGNORECASE if ignore_case else 0
+            regex = re.compile(pattern, flags)
+        except re.error as exc:
+            return f"Invalid regex: {exc}"
+
+        try:
+            target = _resolve_within_workspace(ctx.deps.workspace_dir, subpath)
+        except ValueError as exc:
+            return str(exc)
+        if not target.exists() or not target.is_dir():
+            return f"Directory not found: {subpath}"
+
+        root = ctx.deps.workspace_dir.resolve()
+        results: list[str] = []
+        match_count = 0
+
+        for path in sorted(target.rglob("*")):
+            if any(part in IGNORED_DIRS for part in path.parts) or not path.is_file():
+                continue
+            if file_glob and not fnmatch.fnmatch(path.name, file_glob):
+                continue
+            try:
+                content = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+
+            lines = content.splitlines()
+            rel = str(path.relative_to(root))
+            prev_end = -1
+
+            for lineno, line in enumerate(lines):
+                if not regex.search(line):
+                    continue
+                match_count += 1
+
+                start = max(0, lineno - context_lines)
+                end = min(len(lines), lineno + context_lines + 1)
+
+                if start > prev_end + 1 and prev_end >= 0:
+                    results.append("--")
+                prev_end = end - 1
+
+                for i in range(start, end):
+                    sep = ":" if i == lineno else "-"
+                    results.append(f"{rel}:{i + 1}{sep} {lines[i]}")
+
+                if match_count >= max_matches:
+                    results.append(f"... truncated at {max_matches} matches")
+                    return "\n".join(results)
+
+        return "\n".join(results) if results else f"No matches for pattern '{pattern}'."
+
+    @toolset.tool
+    async def find_workspace_files(
+        ctx: RunContext[AgentContext],
+        name_pattern: str,
+        subpath: str = ".",
+        max_results: int = 100,
+    ) -> str:
+        """
+        Find files in the workspace whose names match a glob pattern.
+
+        Args:
+            name_pattern: Glob pattern for the file name, e.g. "*.py", "test_*.py", "models.py".
+            subpath: Relative directory to search in.
+            max_results: Maximum number of file paths to return.
+        """
+        try:
+            target = _resolve_within_workspace(ctx.deps.workspace_dir, subpath)
+        except ValueError as exc:
+            return str(exc)
+        if not target.exists() or not target.is_dir():
+            return f"Directory not found: {subpath}"
+
+        root = ctx.deps.workspace_dir.resolve()
+        results: list[str] = []
+
+        for path in sorted(target.rglob("*")):
+            if any(part in IGNORED_DIRS for part in path.parts) or not path.is_file():
+                continue
+            if fnmatch.fnmatch(path.name, name_pattern):
+                results.append(str(path.relative_to(root)))
+                if len(results) >= max_results:
+                    results.append(f"... truncated at {max_results} results")
+                    break
+
+        return "\n".join(results) if results else f"No files matching '{name_pattern}'."
 
     if allow_write:
 

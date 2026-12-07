@@ -1,6 +1,6 @@
 # Sdílený PydanticAI Agent (větev `AIAgent`)
 
-Samostatná větev obsahující **pouze definice a nástroje sdíleného PydanticAI agenta** (bez DB/Service/GQL kódu konkrétního subgrafu). Díky tomu si může agenta snadno naklonovat a spouštět libovolný tým ve skupině nad vlastním repozitářem i libovolným GraphQL subgrafem postaveným na **`hrbolek/gql_evolution`** — lokálně i v Docker kontejneru (`spl1x/gql-ai-agent`) s webovým AI rozhraním, editací souborů, perzistentní dlouhodobou pamětí (SQLite + FTS5) a headless prohlížečem **Playwright Chromium**.
+Samostatná větev obsahující **pouze definice a nástroje sdíleného PydanticAI agenta** (bez DB/Service/GQL kódu konkrétního subgrafu). Díky tomu si může agenta snadno naklonovat a spouštět libovolný tým ve skupině nad vlastním repozitářem i libovolným GraphQL subgrafem postaveným na **`hrbolek/gql_evolution`** — lokálně i v Docker kontejneru (`spl1x/gql-ai-agent`) s webovým AI rozhraním, editací souborů, spouštěním terminálových příkazů (`pytest`, `git`, `pip`), strukturovaným plánováním úkolů, perzistentní dlouhodobou pamětí (SQLite + FTS5) a headless prohlížečem **Playwright Chromium**.
 
 ## Struktura
 
@@ -16,7 +16,9 @@ Samostatná větev obsahující **pouze definice a nástroje sdíleného Pydanti
 ├── context.py                    # AgentContext, autodetekce subgrafu a GraphQL executor (HTTP / in-process)
 ├── instructions.md               # Systémové instrukce agenta pro hrbolek/gql_evolution projekty
 ├── toolsets/
-│   ├── repo_toolset.py           # Čtení, vyhledávání, vytváření, editace a mazání souborů ve workspace
+│   ├── repo_toolset.py           # Čtení, vyhledávání (substring + regex grep), vytváření, editace a mazání souborů ve workspace
+│   ├── shell_toolset.py          # Spouštění terminálových příkazů ve workspace (pytest, git, pip, server)
+│   ├── task_toolset.py           # Strukturované plánování víceúrovňových úkolů (uloženo v .agent_plan.json)
 │   ├── browser_toolset.py        # Headless Playwright Chromium (otevření stránky, HTML, kontrola chyb, interakce, screenshot)
 │   ├── gql_toolset.py            # Obecný schema-driven GQL toolset pro jakýkoli hrbolek/gql_evolution subgraf
 │   ├── memory_toolset.py         # Perzistentní dlouhodobá paměť (SQLite + FTS5, izolace podle subgrafu)
