@@ -18,6 +18,7 @@ from context import (
     parse_github_repo_slug,
 )
 from toolsets import (
+    GQLTokenManager,
     SQLiteMemoryStore,
     create_browser_toolset,
     create_docker_toolset,
@@ -104,6 +105,16 @@ def parse_args() -> argparse.Namespace:
         "--disable-docker-access",
         action="store_true",
         help="Disable Docker socket toolset even if ENABLE_DOCKER_ACCESS=true.",
+    )
+    parser.add_argument(
+        "--gql-auto-auth",
+        action="store_true",
+        help="Enable lazy automatic GraphQL JWT acquisition/refresh (overrides GQL_AUTO_AUTH).",
+    )
+    parser.add_argument(
+        "--disable-gql-auto-auth",
+        action="store_true",
+        help="Disable automatic GraphQL JWT acquisition even if GQL_AUTO_AUTH=true.",
     )
     parser.add_argument(
         "--disable-browser",
@@ -214,6 +225,20 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         )
     docker_compose_project = (os.getenv("DOCKER_COMPOSE_PROJECT") or "").strip() or None
 
+    if args.disable_gql_auto_auth:
+        gql_auto_auth = False
+    elif args.gql_auto_auth:
+        gql_auto_auth = True
+    else:
+        gql_auto_auth = _parse_bool(
+            os.getenv("GQL_AUTO_AUTH"),
+            default=True,
+        )
+    gql_token = (os.getenv("GQL_TOKEN") or "").strip() or None
+    gql_auth_url = (os.getenv("GQL_AUTH_URL") or "").strip() or None
+    gql_auth_username = (os.getenv("GQL_AUTH_USERNAME") or "").strip() or None
+    gql_auth_password = (os.getenv("GQL_AUTH_PASSWORD") or "").strip() or None
+
     return {
         "AI_MODEL": os.getenv("AI_MODEL"),
         "AI_BASE_URL": os.getenv("AI_BASE_URL"),
@@ -221,7 +246,11 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         "SUBGRAPH_NAME": subgraph_name,
         "PROJECT_REPO_URL": project_repo_url,
         "GQL_ENDPOINT": os.getenv("GQL_ENDPOINT", "http://localhost:33008/gql"),
-        "GQL_TOKEN": os.getenv("GQL_TOKEN"),
+        "GQL_TOKEN": gql_token,
+        "GQL_AUTO_AUTH": gql_auto_auth,
+        "GQL_AUTH_URL": gql_auth_url,
+        "GQL_AUTH_USERNAME": gql_auth_username,
+        "GQL_AUTH_PASSWORD": gql_auth_password,
         "GITHUB_TOKEN": os.getenv("GITHUB_TOKEN"),
         "GITHUB_MCP_URL": os.getenv("GITHUB_MCP_URL", DEFAULT_GITHUB_MCP_URL),
         "GITHUB_MCP_TOOLSETS": os.getenv(
@@ -348,9 +377,28 @@ def main() -> None:
         if not config[key]:
             raise RuntimeError(f"{key} is not configured. Copy .env.example to .env and fill it in.")
 
+    gql_enabled = bool(config["ENABLE_GQL"] and config["GQL_ENDPOINT"])
+    token_manager = (
+        GQLTokenManager(
+            static_token=config["GQL_TOKEN"],
+            auto_auth=config["GQL_AUTO_AUTH"],
+            auth_url=config["GQL_AUTH_URL"],
+            username=config["GQL_AUTH_USERNAME"],
+            password=config["GQL_AUTH_PASSWORD"],
+            workspace_dir=config["WORKSPACE_DIR"],
+            gql_endpoint=config["GQL_ENDPOINT"],
+            allow_browser_fallback=config["ENABLE_BROWSER"],
+        )
+        if gql_enabled
+        else None
+    )
     executor = (
-        create_http_execution_context(config["GQL_ENDPOINT"], config["GQL_TOKEN"])
-        if config["ENABLE_GQL"] and config["GQL_ENDPOINT"]
+        create_http_execution_context(
+            config["GQL_ENDPOINT"],
+            config["GQL_TOKEN"],
+            token_manager=token_manager,
+        )
+        if gql_enabled
         else None
     )
     memory_db_path = config["MEMORY_DIR"] / "memory.db"
@@ -361,10 +409,13 @@ def main() -> None:
         executor=executor,
         workspace_dir=config["WORKSPACE_DIR"],
         authorization_token=config["GQL_TOKEN"],
+        token_manager=token_manager,
         project_repo_url=config["PROJECT_REPO_URL"],
         docker_compose_project=config["DOCKER_COMPOSE_PROJECT"],
         memory_store=memory_store,
     )
+    if token_manager is not None:
+        token_manager.set_on_token_updated(lambda tok: setattr(deps, "authorization_token", tok))
 
     agent = create_agent(config)
     github_mcp_enabled = bool(config["ENABLE_GITHUB_MCP"] and config["GITHUB_TOKEN"])
@@ -382,6 +433,8 @@ def main() -> None:
     print(f"Tasks:        {'enabled' if config['ENABLE_TASKS'] else 'disabled'}")
     print(f"Browser:      {'enabled (Playwright Chromium)' if config['ENABLE_BROWSER'] else 'disabled'}")
     print(f"GQL endpoint: {config['GQL_ENDPOINT'] if executor else 'disabled'}")
+    if token_manager is not None:
+        print(f"GQL auth:     {token_manager.describe_mode()}")
     print(
         f"Memory:       {f'{memory_db_path} ({memory_mode})' if memory_store else 'disabled'}"
     )

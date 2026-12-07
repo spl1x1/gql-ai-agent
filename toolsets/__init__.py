@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 __all__ = [
+    "GQLTokenManager",
     "SQLiteMemoryStore",
     "create_browser_toolset",
     "create_docker_toolset",
@@ -17,6 +18,10 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
+    if name == "GQLTokenManager":
+        from .gql_auth import GQLTokenManager
+
+        return GQLTokenManager
     if name == "SQLiteMemoryStore":
         from .memory_toolset import SQLiteMemoryStore
 

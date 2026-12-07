@@ -6,6 +6,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
+from toolsets.gql_auth import (
+    GQLTokenManager,
+    is_auth_error_response,
+    is_safe_cookie_token,
+    strip_bearer_prefix,
+)
+
 if TYPE_CHECKING:
     from toolsets.memory_toolset import SQLiteMemoryStore
 
@@ -18,6 +25,11 @@ _GITHUB_REPO_RE = re.compile(
 GraphQLExecutor = Callable[
     [str, dict[str, Any] | None],
     Awaitable[dict[str, Any]],
+]
+
+HTTPPostFn = Callable[
+    [str, dict[str, Any], dict[str, str], float],
+    Awaitable[tuple[int, dict[str, Any]]],
 ]
 
 
@@ -75,44 +87,108 @@ def create_execution_context(schema: Any) -> GraphQLExecutor:
     return execute_gql
 
 
+async def _default_http_post(
+    endpoint_url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout_seconds: float,
+) -> tuple[int, dict[str, Any]]:
+    import aiohttp
+
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(endpoint_url, json=payload, headers=headers) as response:
+            try:
+                body = await response.json()
+            except Exception:
+                text = await response.text()
+                return response.status, {
+                    "data": None,
+                    "errors": [{"message": f"HTTP {response.status}: {text[:500]}"}],
+                }
+            if not isinstance(body, dict):
+                return response.status, {
+                    "data": None,
+                    "errors": [{"message": f"HTTP {response.status}: Unexpected JSON response"}],
+                }
+            if response.status >= 400 and "errors" not in body:
+                return response.status, {
+                    "data": body.get("data"),
+                    "errors": [{"message": f"HTTP {response.status}", "body": body}],
+                }
+            return response.status, body
+
+
+def _build_gql_headers(token: str | None) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if token:
+        cleaned = strip_bearer_prefix(token)
+        if cleaned:
+            headers["Authorization"] = f"Bearer {cleaned}"
+            if is_safe_cookie_token(cleaned):
+                headers["Cookie"] = f"authorization={cleaned}"
+    return headers
+
+
 def create_http_execution_context(
     endpoint_url: str,
     authorization_token: str | None = None,
     timeout_seconds: float = 30.0,
+    token_manager: GQLTokenManager | None = None,
+    post_fn: HTTPPostFn | None = None,
 ) -> GraphQLExecutor:
-    """HTTP executor sending GraphQL operations via POST."""
+    """HTTP executor sending GraphQL operations via POST with optional lazy auto-auth & refresh."""
+    sender = post_fn or _default_http_post
 
     async def execute_gql(
         query: str,
         variables: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        import aiohttp
-
-        headers = {"Content-Type": "application/json"}
-        if authorization_token:
-            headers["Authorization"] = f"Bearer {authorization_token}"
-
         payload: dict[str, Any] = {"query": query}
         if variables:
             payload["variables"] = variables
 
-        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(endpoint_url, json=payload, headers=headers) as response:
-                try:
-                    body = await response.json()
-                except Exception:
-                    text = await response.text()
-                    return {
-                        "data": None,
-                        "errors": [{"message": f"HTTP {response.status}: {text[:500]}"}],
-                    }
-                if response.status >= 400 and "errors" not in body:
-                    return {
-                        "data": body.get("data"),
-                        "errors": [{"message": f"HTTP {response.status}", "body": body}],
-                    }
+        auth_warning: str | None = None
+        token: str | None = authorization_token
+        if token_manager is not None:
+            try:
+                token = await token_manager.get_token()
+            except Exception as exc:
+                # Allow unprotected GraphQL endpoints to still succeed; surface error if 401/403 occurs.
+                auth_warning = str(exc)
+                token = None
+
+        status, body = await sender(
+            endpoint_url,
+            payload,
+            _build_gql_headers(token),
+            timeout_seconds,
+        )
+
+        if is_auth_error_response(status, body) and token_manager is not None and token_manager.can_refresh:
+            try:
+                refreshed = await token_manager.get_token(force_refresh=True)
+            except Exception as exc:
+                refresh_err = str(exc)
+                errors = list(body.get("errors") or []) if isinstance(body, dict) else []
+                errors.append({"message": f"GQL auto-auth failed: {refresh_err}"})
+                return {"data": body.get("data") if isinstance(body, dict) else None, "errors": errors}
+
+            if refreshed:
+                _, body = await sender(
+                    endpoint_url,
+                    payload,
+                    _build_gql_headers(refreshed),
+                    timeout_seconds,
+                )
                 return body
+
+        if is_auth_error_response(status, body) and auth_warning:
+            errors = list(body.get("errors") or []) if isinstance(body, dict) else []
+            errors.append({"message": f"GQL auto-auth failed: {auth_warning}"})
+            return {"data": body.get("data") if isinstance(body, dict) else None, "errors": errors}
+
+        return body
 
     return execute_gql
 
@@ -126,6 +202,7 @@ class AgentContext:
     workspace_dir: Path = field(default_factory=lambda: Path.cwd().resolve())
     user_id: str | None = None
     authorization_token: str | None = None
+    token_manager: GQLTokenManager | None = None
     project_repo_url: str | None = None
     docker_compose_project: str | None = None
     memory_store: SQLiteMemoryStore | None = None

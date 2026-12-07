@@ -1,7 +1,7 @@
 # GQL AI Agent (`spl1x/gql-ai-agent`)
 
 Kontejner se sdíleným **PydanticAI agentem** a vestavěným **webovým AI chat rozhraním** (port `7932`).
-Podporuje napojení na libovolný OpenAI-compatible LLM endpoint (Google Gemini, OpenAI, lokální modely), libovolný GraphQL subgraf založený na **`hrbolek/gql_evolution`** (dynamická introspekce schématu, Apollo Federation SDL `_service { sdl }`, automatické `*Page` / `*ById` dotazy i libovolné mutace), čtení i editaci souborů připojeného repozitáře (`/workspace`), perzistentní dlouhodobou paměť (SQLite + FTS5), volitelnou správu Docker kontejnerů (`ENABLE_DOCKER_ACCESS`), headless prohlížeč **Playwright Chromium** a vzdálený **GitHub MCP server**.
+Podporuje napojení na libovolný OpenAI-compatible LLM endpoint (Google Gemini, OpenAI, lokální modely), libovolný GraphQL subgraf založený na **`hrbolek/gql_evolution`** (dynamická introspekce schématu, Apollo Federation SDL `_service { sdl }`, automatické získání a obnova JWT tokenu přes `GQL_AUTO_AUTH`, `*Page` / `*ById` dotazy i libovolné mutace), čtení i editaci souborů připojeného repozitáře (`/workspace`), perzistentní dlouhodobou paměť (SQLite + FTS5), volitelnou správu Docker kontejnerů (`ENABLE_DOCKER_ACCESS`), headless prohlížeč **Playwright Chromium** a vzdálený **GitHub MCP server**.
 
 ---
 
@@ -68,7 +68,11 @@ docker compose up -d
 | `AI_BASE_URL` | **Ano** | – | Base URL OpenAI-compatible API (např. `https://generativelanguage.googleapis.com/v1beta/openai/` nebo `https://api.openai.com/v1`). |
 | `AI_API_KEY` | **Ano** | – | API klíč ke zvolenému LLM providerovi. |
 | `GQL_ENDPOINT` | Ne | `http://localhost:33008/gql` | URL GraphQL subgrafu (`hrbolek/gql_evolution`). Pro server běžící na hostiteli použij `http://host.docker.internal:33008/gql`. Prázdná hodnota = GQL toolset vypnut. |
-| `GQL_TOKEN` | Ne | *(prázdné)* | JWT token pro autorizaci proti GraphQL endpointu (**bez** prefixu `Bearer `, doplňuje se automaticky). |
+| `GQL_TOKEN` | Ne | *(prázdné)* | Volitelný statický JWT token (**bez** prefixu `Bearer `). Pokud zůstane prázdný a `GQL_AUTO_AUTH=true`, získá se automaticky. |
+| `GQL_AUTO_AUTH` | Ne | `true` | `true` = lazy automatické přihlášení a obnova JWT tokenu v RAM (z `.env` nebo `docker-compose.yml` ve `/workspace`). |
+| `GQL_AUTH_URL` | Ne | *(autodetekce)* | Volitelná URL auth/frontend služby (např. `http://host.docker.internal:33001`). |
+| `GQL_AUTH_USERNAME` | Ne | *(autodetekce)* | Volitelný uživatel/e-mail pro auto-login (prázdné = vyčte se z `docker-compose.yml` nebo výchozí dev účet). |
+| `GQL_AUTH_PASSWORD` | Ne | *(autodetekce)* | Volitelné heslo pro auto-login (prázdné = vyčte se z `docker-compose.yml` nebo výchozí dev heslo). |
 | `SUBGRAPH_NAME` | Ne | *(autodetekce)* | Volitelný název subgrafu. Když zůstane prázdný, zjistí se automaticky z `pyproject.toml` ve `/workspace`, názvu složky, nebo použije `gql_evolution`. |
 | `PROJECT_REPO_URL` | Ne | *(prázdné)* | Volitelný odkaz na Git repozitář cílového projektu (např. `https://github.com/org/muj-gql-projekt.git`). Předává se agentovi do běhového kontextu (včetně `owner/repo` pro GitHub MCP). |
 | `GITHUB_TOKEN` | Ne | *(prázdné)* | GitHub Personal Access Token. Po vyplnění se automaticky připojí GitHub MCP server. |
@@ -100,7 +104,11 @@ AI_API_KEY=tvuj-api-klic
 
 # GraphQL subgraf (hrbolek/gql_evolution) běžící na hostiteli
 GQL_ENDPOINT=http://host.docker.internal:33008/gql
-GQL_TOKEN=eyJhbGciOiJSUzI1NiIs...
+GQL_TOKEN=
+GQL_AUTO_AUTH=true
+GQL_AUTH_URL=
+GQL_AUTH_USERNAME=
+GQL_AUTH_PASSWORD=
 SUBGRAPH_NAME=
 PROJECT_REPO_URL=https://github.com/org/muj-gql-projekt.git
 
