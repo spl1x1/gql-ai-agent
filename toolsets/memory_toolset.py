@@ -453,6 +453,24 @@ class SQLiteMemoryStore:
             ).fetchall()
             return [_row_to_dict(r) for r in rows]
 
+    def get_by_key(
+        self,
+        key: str,
+        *,
+        subgraph_name: str,
+        scope: str = "global",
+    ) -> dict[str, Any] | None:
+        norm_key = _normalize_key(key)
+        if norm_key is None:
+            return None
+        resolved_scope = _normalize_scope_for_write(scope, subgraph_name)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM memories WHERE scope = ? AND key = ?",
+                (resolved_scope, norm_key),
+            ).fetchone()
+            return _row_to_dict(row) if row is not None else None
+
     def forget(
         self,
         identifier: str | int,

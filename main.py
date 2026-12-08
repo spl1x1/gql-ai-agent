@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +20,12 @@ from context import (
     is_running_in_docker,
     parse_github_repo_slug,
 )
+from models_config import build_chat_models, resolve_model_specs
+from observability import (
+    DEFAULT_OBSERVABILITY_PROJECT_NAME,
+    DEFAULT_OBSERVABILITY_SERVICE_NAME,
+    configure_observability,
+)
 from toolsets import (
     GQLTokenManager,
     SQLiteMemoryStore,
@@ -26,6 +35,7 @@ from toolsets import (
     create_github_mcp_toolset,
     create_gql_toolset,
     create_memory_toolset,
+    create_repo_indexer_toolset,
     create_repo_toolset,
     create_shell_toolset,
     create_task_toolset,
@@ -33,6 +43,10 @@ from toolsets import (
 from toolsets.github_mcp import (
     DEFAULT_GITHUB_MCP_TOOLSETS,
     DEFAULT_GITHUB_MCP_URL,
+)
+from toolsets.repo_indexer_toolset import (
+    extract_repo_urls_from_instructions,
+    run_index_repositories,
 )
 
 AGENT_ROOT = Path(__file__).resolve().parent
@@ -49,6 +63,24 @@ def parse_args() -> argparse.Namespace:
         "--env-file",
         type=Path,
         help="Path to .env file.",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Primary LLM model name (overrides AI_MODEL).",
+    )
+    parser.add_argument(
+        "--models",
+        type=str,
+        default=None,
+        help="Additional LLM models for Web UI selector: 'auto' or comma-separated list (overrides AI_MODELS).",
+    )
+    parser.add_argument(
+        "--models-json",
+        type=str,
+        default=None,
+        help="Inline JSON array or path to JSON file defining additional LLM models/providers (overrides AI_MODELS_JSON).",
     )
     parser.add_argument(
         "--workspace",
@@ -95,6 +127,32 @@ def parse_args() -> argparse.Namespace:
         "--disable-memory",
         action="store_true",
         help="Disable persistent SQLite long-term memory.",
+    )
+    parser.add_argument(
+        "--ingest-repos",
+        nargs="+",
+        default=None,
+        help="One or more repository URLs (or path to a text file with URLs) to index into persistent memory and exit.",
+    )
+    parser.add_argument(
+        "--force-ingest",
+        action="store_true",
+        help="Force re-indexing in --ingest-repos even if commit SHA and tag match memory.",
+    )
+    parser.add_argument(
+        "--disable-auto-index-repos",
+        action="store_true",
+        help="Disable automatic startup indexing of repositories listed in instructions.md.",
+    )
+    parser.add_argument(
+        "--disable-observability",
+        action="store_true",
+        help="Disable OpenTelemetry / Phoenix / Logfire observability instrumentation.",
+    )
+    parser.add_argument(
+        "--observability-console",
+        action="store_true",
+        help="Print OpenTelemetry spans to stdout in addition to configured exporters.",
     )
     parser.add_argument(
         "--enable-docker-access",
@@ -174,6 +232,12 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         if default_env.exists():
             load_dotenv(default_env)
 
+    ai_model = (args.model or os.getenv("AI_MODEL") or "").strip() or None
+    ai_models = (args.models if args.models is not None else os.getenv("AI_MODELS") or "").strip() or None
+    ai_models_json = (
+        args.models_json if args.models_json is not None else os.getenv("AI_MODELS_JSON") or ""
+    ).strip() or None
+
     workspace_raw = args.workspace or os.getenv("WORKSPACE_DIR") or "."
     workspace_dir = Path(workspace_raw).resolve()
     subgraph_name = detect_subgraph_name(workspace_dir, os.getenv("SUBGRAPH_NAME"))
@@ -214,6 +278,32 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         DEFAULT_MEMORY_PROMPT_MAX_CHARS,
         minimum=0,
     )
+    auto_index_repos = (not args.disable_auto_index_repos) and _parse_bool(
+        os.getenv("AUTO_INDEX_REPOS"),
+        default=True,
+    )
+    enable_observability = (not args.disable_observability) and _parse_bool(
+        os.getenv("ENABLE_OBSERVABILITY"),
+        default=True,
+    )
+    observability_console = args.observability_console or _parse_bool(
+        os.getenv("OBSERVABILITY_CONSOLE"),
+        default=False,
+    )
+    observability_include_content = _parse_bool(
+        os.getenv("OBSERVABILITY_INCLUDE_CONTENT"),
+        default=True,
+    )
+    otlp_endpoint = (os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip() or None
+    otlp_headers = (os.getenv("OTEL_EXPORTER_OTLP_HEADERS") or "").strip() or None
+    logfire_token = (os.getenv("LOGFIRE_TOKEN") or "").strip() or None
+    observability_service_name = (
+        os.getenv("OBSERVABILITY_SERVICE_NAME") or DEFAULT_OBSERVABILITY_SERVICE_NAME
+    ).strip() or DEFAULT_OBSERVABILITY_SERVICE_NAME
+    observability_project_name = (
+        os.getenv("OBSERVABILITY_PROJECT_NAME") or DEFAULT_OBSERVABILITY_PROJECT_NAME
+    ).strip() or DEFAULT_OBSERVABILITY_PROJECT_NAME
+
     if args.disable_docker_access:
         enable_docker_access = False
     elif args.enable_docker_access:
@@ -240,7 +330,9 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
     gql_auth_password = (os.getenv("GQL_AUTH_PASSWORD") or "").strip() or None
 
     return {
-        "AI_MODEL": os.getenv("AI_MODEL"),
+        "AI_MODEL": ai_model,
+        "AI_MODELS": ai_models,
+        "AI_MODELS_JSON": ai_models_json,
         "AI_BASE_URL": os.getenv("AI_BASE_URL"),
         "AI_API_KEY": os.getenv("AI_API_KEY"),
         "SUBGRAPH_NAME": subgraph_name,
@@ -271,6 +363,15 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         "MEMORY_DIR": memory_dir,
         "MEMORY_READONLY": memory_readonly,
         "MEMORY_PROMPT_MAX_CHARS": memory_prompt_max_chars,
+        "AUTO_INDEX_REPOS": auto_index_repos,
+        "ENABLE_OBSERVABILITY": enable_observability,
+        "OTEL_EXPORTER_OTLP_ENDPOINT": otlp_endpoint,
+        "OTEL_EXPORTER_OTLP_HEADERS": otlp_headers,
+        "LOGFIRE_TOKEN": logfire_token,
+        "OBSERVABILITY_CONSOLE": observability_console,
+        "OBSERVABILITY_SERVICE_NAME": observability_service_name,
+        "OBSERVABILITY_PROJECT_NAME": observability_project_name,
+        "OBSERVABILITY_INCLUDE_CONTENT": observability_include_content,
         "ENABLE_DOCKER_ACCESS": enable_docker_access,
         "DOCKER_COMPOSE_PROJECT": docker_compose_project,
     }
@@ -282,15 +383,22 @@ def load_instructions(instructions_file: Path) -> str:
     return instructions_file.read_text(encoding="utf-8").strip()
 
 
-def create_agent(config: dict[str, Any]) -> Agent[AgentContext]:
-    provider = OpenAIProvider(
-        base_url=config["AI_BASE_URL"],
-        api_key=config["AI_API_KEY"],
-    )
-    model = OpenAIChatModel(
-        config["AI_MODEL"],
-        provider=provider,
-    )
+def create_agent(
+    config: dict[str, Any],
+    *,
+    primary_model: OpenAIChatModel | None = None,
+) -> Agent[AgentContext]:
+    if primary_model is None:
+        provider = OpenAIProvider(
+            base_url=config["AI_BASE_URL"],
+            api_key=config["AI_API_KEY"],
+        )
+        model = OpenAIChatModel(
+            config["AI_MODEL"],
+            provider=provider,
+        )
+    else:
+        model = primary_model
 
     allow_write = not config["WORKSPACE_READONLY"]
     toolsets: list[Any] = [create_repo_toolset(allow_write=allow_write)]
@@ -311,7 +419,10 @@ def create_agent(config: dict[str, Any]) -> Agent[AgentContext]:
         toolsets.append(create_gql_toolset())
 
     if config["ENABLE_MEMORY"]:
-        toolsets.append(create_memory_toolset(allow_write=not config["MEMORY_READONLY"]))
+        memory_writable = not config["MEMORY_READONLY"]
+        toolsets.append(create_memory_toolset(allow_write=memory_writable))
+        if memory_writable:
+            toolsets.append(create_repo_indexer_toolset(allow_write=True))
 
     if config["ENABLE_DOCKER_ACCESS"]:
         toolsets.append(create_docker_toolset())
@@ -369,13 +480,104 @@ def create_agent(config: dict[str, Any]) -> Agent[AgentContext]:
     return agent
 
 
+def _resolve_ingest_inputs(raw_args: list[str]) -> list[str]:
+    urls: list[str] = []
+    for entry in raw_args:
+        candidate = Path(entry)
+        if candidate.is_file():
+            urls.append(candidate.read_text(encoding="utf-8", errors="replace"))
+        else:
+            urls.append(entry)
+    return urls
+
+
+def _run_startup_repo_sync(
+    deps: AgentContext,
+    repo_urls: list[str],
+    *,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Sync default repositories from instructions.md into persistent memory (skipping unchanged commits)."""
+    try:
+        report_raw = asyncio.run(
+            run_index_repositories(
+                deps,
+                repo_urls=repo_urls,
+                scope="global",
+                use_llm_summary=True,
+                force=False,
+                progress_callback=lambda msg: print(f"[auto-index] {msg}", flush=True),
+                stop_event=stop_event,
+            )
+        )
+        try:
+            report = json.loads(report_raw)
+            print(
+                f"[auto-index] done (indexed={report.get('indexed', 0)}, "
+                f"skipped={report.get('skipped', 0)}, failed={report.get('failed', 0)})",
+                flush=True,
+            )
+        except json.JSONDecodeError:
+            print(f"[auto-index] {report_raw}", flush=True)
+    except Exception as exc:
+        print(f"[auto-index] warning: startup repository sync failed: {exc}", flush=True)
+
+
 def main() -> None:
     args = parse_args()
     config = load_configuration(args)
 
+    memory_db_path = config["MEMORY_DIR"] / "memory.db"
+    memory_store = SQLiteMemoryStore(memory_db_path) if config["ENABLE_MEMORY"] else None
+
+    if args.ingest_repos:
+        if memory_store is None or config["MEMORY_READONLY"]:
+            raise RuntimeError("--ingest-repos requires writable persistent memory (ENABLE_MEMORY=true, MEMORY_READONLY=false).")
+        deps = AgentContext(
+            subgraph_name=config["SUBGRAPH_NAME"],
+            workspace_dir=config["WORKSPACE_DIR"],
+            github_token=config["GITHUB_TOKEN"],
+            project_repo_url=config["PROJECT_REPO_URL"],
+            memory_store=memory_store,
+        )
+        try:
+            report = asyncio.run(
+                run_index_repositories(
+                    deps,
+                    repo_urls=_resolve_ingest_inputs(args.ingest_repos),
+                    scope="global",
+                    force=args.force_ingest,
+                )
+            )
+            print(report)
+        finally:
+            memory_store.close()
+        return
+
     for key in ("AI_MODEL", "AI_BASE_URL", "AI_API_KEY"):
         if not config[key]:
             raise RuntimeError(f"{key} is not configured. Copy .env.example to .env and fill it in.")
+
+    obs_handle = configure_observability(
+        enabled=config["ENABLE_OBSERVABILITY"],
+        otlp_endpoint=config["OTEL_EXPORTER_OTLP_ENDPOINT"],
+        otlp_headers=config["OTEL_EXPORTER_OTLP_HEADERS"],
+        logfire_token=config["LOGFIRE_TOKEN"],
+        console=config["OBSERVABILITY_CONSOLE"],
+        service_name=config["OBSERVABILITY_SERVICE_NAME"],
+        project_name=config["OBSERVABILITY_PROJECT_NAME"],
+        subgraph_name=config["SUBGRAPH_NAME"],
+        include_content=config["OBSERVABILITY_INCLUDE_CONTENT"],
+    )
+
+    model_specs = resolve_model_specs(
+        primary_model=config["AI_MODEL"],
+        base_url=config["AI_BASE_URL"],
+        api_key=config["AI_API_KEY"],
+        ai_models=config["AI_MODELS"],
+        ai_models_json=config["AI_MODELS_JSON"],
+    )
+    primary_model, web_models = build_chat_models(model_specs)
 
     gql_enabled = bool(config["ENABLE_GQL"] and config["GQL_ENDPOINT"])
     token_manager = (
@@ -401,8 +603,6 @@ def main() -> None:
         if gql_enabled
         else None
     )
-    memory_db_path = config["MEMORY_DIR"] / "memory.db"
-    memory_store = SQLiteMemoryStore(memory_db_path) if config["ENABLE_MEMORY"] else None
 
     deps = AgentContext(
         subgraph_name=config["SUBGRAPH_NAME"],
@@ -410,6 +610,7 @@ def main() -> None:
         workspace_dir=config["WORKSPACE_DIR"],
         authorization_token=config["GQL_TOKEN"],
         token_manager=token_manager,
+        github_token=config["GITHUB_TOKEN"],
         project_repo_url=config["PROJECT_REPO_URL"],
         docker_compose_project=config["DOCKER_COMPOSE_PROJECT"],
         memory_store=memory_store,
@@ -417,13 +618,25 @@ def main() -> None:
     if token_manager is not None:
         token_manager.set_on_token_updated(lambda tok: setattr(deps, "authorization_token", tok))
 
-    agent = create_agent(config)
+    agent = create_agent(config, primary_model=primary_model)
+    instructions_text = load_instructions(config["INSTRUCTIONS_FILE"])
+    startup_repos = extract_repo_urls_from_instructions(instructions_text)
+    auto_index_enabled = bool(
+        memory_store
+        and not config["MEMORY_READONLY"]
+        and config["AUTO_INDEX_REPOS"]
+        and startup_repos
+    )
+
     github_mcp_enabled = bool(config["ENABLE_GITHUB_MCP"] and config["GITHUB_TOKEN"])
     workspace_mode = "read-only" if config["WORKSPACE_READONLY"] else "read-write"
     memory_mode = "read-only" if config["MEMORY_READONLY"] else "read-write"
 
     print("Shared PydanticAI Agent")
     print(f"AI model:     {config['AI_MODEL']}")
+    if len(model_specs) > 1:
+        names_preview = ", ".join(s.model_name for s in model_specs)
+        print(f"AI models:    {len(model_specs)} available ({names_preview})")
     print(f"AI endpoint:  {config['AI_BASE_URL']}")
     print(f"Workspace:    {config['WORKSPACE_DIR']} ({workspace_mode})")
     print(f"Subgraph:     {config['SUBGRAPH_NAME']}")
@@ -439,21 +652,56 @@ def main() -> None:
         f"Memory:       {f'{memory_db_path} ({memory_mode})' if memory_store else 'disabled'}"
     )
     print(
+        f"Repo indexer: {'enabled (index_repositories)' if (memory_store and not config['MEMORY_READONLY']) else 'disabled'}"
+    )
+    if auto_index_enabled:
+        mode_note = "background" if args.web else "startup"
+        print(
+            f"Auto-index:   {len(startup_repos)} repos from {config['INSTRUCTIONS_FILE'].name} "
+            f"({mode_note}, skip unchanged commits)"
+        )
+    elif not config["AUTO_INDEX_REPOS"]:
+        print("Auto-index:   disabled (AUTO_INDEX_REPOS=false)")
+    elif not startup_repos:
+        print("Auto-index:   none listed in instructions")
+    else:
+        print("Auto-index:   disabled (memory disabled or read-only)")
+    print(f"Observability:{' '}{obs_handle.describe()}")
+    print(
         f"Docker:       {'enabled (Docker socket)' if config['ENABLE_DOCKER_ACCESS'] else 'disabled (ENABLE_DOCKER_ACCESS=false)'}"
     )
     print(f"GitHub MCP:   {'enabled' if github_mcp_enabled else 'disabled (GITHUB_TOKEN not set)'}")
     print()
 
+    auto_index_stop = threading.Event()
+    auto_index_thread: threading.Thread | None = None
+
     try:
         if args.web:
             import uvicorn
 
-            app = agent.to_web(deps=deps, allowed_hosts=["*"])
-            print(f"Web UI:       http://localhost:{args.port}")
+            if auto_index_enabled:
+                auto_index_thread = threading.Thread(
+                    target=_run_startup_repo_sync,
+                    args=(deps, startup_repos),
+                    kwargs={"stop_event": auto_index_stop},
+                    name="repo-auto-indexer",
+                    daemon=True,
+                )
+                auto_index_thread.start()
+
+            app = agent.to_web(models=web_models, deps=deps, allowed_hosts=["*"])
+            print(f"Web UI:       http://localhost:{args.port}", flush=True)
             uvicorn.run(app, host=args.host, port=args.port)
         else:
+            if auto_index_enabled:
+                _run_startup_repo_sync(deps, startup_repos, stop_event=auto_index_stop)
             agent.to_cli_sync(deps=deps)
     finally:
+        auto_index_stop.set()
+        if auto_index_thread is not None and auto_index_thread.is_alive():
+            auto_index_thread.join(timeout=5.0)
+        obs_handle.shutdown()
         if memory_store is not None:
             memory_store.close()
 
