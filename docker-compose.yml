@@ -1,4 +1,17 @@
 services:
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    container_name: gql-ai-agent-phoenix
+    ports:
+      - "${PHOENIX_PORT:-6006}:6006"
+      - "${PHOENIX_GRPC_PORT:-4317}:4317"
+    environment:
+      PHOENIX_WORKING_DIR: /phoenix-data
+      PHOENIX_ENABLE_AUTH: "${PHOENIX_ENABLE_AUTH:-false}"
+    volumes:
+      - "phoenix_data:/phoenix-data"
+    restart: unless-stopped
+
   ai_agent:
     build:
       context: .
@@ -6,6 +19,8 @@ services:
     image: spl1x/gql-ai-agent:latest
     container_name: gql-ai-agent
     shm_size: "1gb"
+    depends_on:
+      - phoenix
     ports:
       - "${AGENT_PORT:-7932}:7932"
     env_file:
@@ -14,6 +29,7 @@ services:
     environment:
       WORKSPACE_DIR: /workspace
       MEMORY_DIR: /data/memory
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://phoenix:6006/v1/traces}
     group_add:
       - "${DOCKER_GID:-0}"
     volumes:
@@ -26,3 +42,4 @@ services:
 
 volumes:
   agent_memory:
+  phoenix_data:

@@ -11,6 +11,7 @@ __all__ = [
     "create_gql_toolset",
     "create_github_mcp_toolset",
     "create_memory_toolset",
+    "create_repo_indexer_toolset",
     "create_repo_toolset",
     "create_shell_toolset",
     "create_task_toolset",
@@ -46,6 +47,10 @@ def __getattr__(name: str) -> Any:
         from .memory_toolset import create_memory_toolset
 
         return create_memory_toolset
+    if name == "create_repo_indexer_toolset":
+        from .repo_indexer_toolset import create_repo_indexer_toolset
+
+        return create_repo_indexer_toolset
     if name == "create_repo_toolset":
         from .repo_toolset import create_repo_toolset
 

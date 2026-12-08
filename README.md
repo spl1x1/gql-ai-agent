@@ -1,22 +1,25 @@
 # Sdílený PydanticAI Agent (větev `AIAgent`)
 
-Samostatná větev obsahující **pouze definice a nástroje sdíleného PydanticAI agenta** (bez DB/Service/GQL kódu konkrétního subgrafu). Díky tomu si může agenta snadno naklonovat a spouštět libovolný tým ve skupině nad vlastním repozitářem i libovolným GraphQL subgrafem postaveným na **`hrbolek/gql_evolution`** — lokálně i v Docker kontejneru (`spl1x/gql-ai-agent`) s webovým AI rozhraním, editací souborů, spouštěním terminálových příkazů (`pytest`, `git`, `pip`), strukturovaným plánováním úkolů, perzistentní dlouhodobou pamětí (SQLite + FTS5), volitelným řízením Docker kontejnerů a headless prohlížečem **Playwright Chromium**.
+Samostatná větev obsahující **pouze definice a nástroje sdíleného PydanticAI agenta** (bez DB/Service/GQL kódu konkrétního subgrafu). Díky tomu si může agenta snadno naklonovat a spouštět libovolný tým ve skupině nad vlastním repozitářem i libovolným GraphQL subgrafem postaveným na **`hrbolek/gql_evolution`** — lokálně i v Docker kontejneru (`spl1x/gql-ai-agent`) s webovým AI rozhraním, editací souborů, spouštěním terminálových příkazů (`pytest`, `git`, `pip`), strukturovaným plánováním úkolů, perzistentní dlouhodobou pamětí (SQLite + FTS5), automatickým i ručním indexováním externích Git repozitářů (`index_repositories` + `AUTO_INDEX_REPOS`), OpenTelemetry observability (**Arize Phoenix** / OTLP / Logfire), volitelným řízením Docker kontejnerů a headless prohlížečem **Playwright Chromium**.
 
 ## Struktura
 
 ```text
 .
-├── Dockerfile                    # Kontejner s PydanticAI Web UI (port 7932), Docker CLI/Compose a Playwright Chromium
-├── docker-compose.yml            # Jednoduché spuštění kontejneru + připojení workspace, memory volume a Docker socketu
+├── Dockerfile                    # Kontejner s PydanticAI Web UI (port 7932), Git, Docker CLI/Compose a Playwright Chromium
+├── docker-compose.yml            # Spuštění agenta + lokální Arize Phoenix observability (port 6006), memory volume a Docker socket
 ├── DOCKERHUB.md                  # Poznámky a dokumentace proměnných pro Docker Hub
 ├── .dockerignore
 ├── .github/workflows/
 │   └── docker-ai-agent.yml       # Automatický build, push na spl1x/gql-ai-agent a sync DOCKERHUB.md
-├── main.py                       # Vstupní bod (CLI i --web UI)
+├── main.py                       # Vstupní bod (CLI, --ingest-repos, startup auto-index, observability i --web UI)
 ├── context.py                    # AgentContext, autodetekce subgrafu a GraphQL executor (HTTP + auto-auth / in-process)
-├── instructions.md               # Systémové instrukce agenta pro hrbolek/gql_evolution projekty
+├── observability.py              # OpenTelemetry / Arize Phoenix / Pydantic Logfire instrumentace pro PydanticAI
+├── instructions.md               # Systémové instrukce agenta + výchozí seznam repozitářů pro startup indexaci
 ├── toolsets/
 │   ├── repo_toolset.py           # Čtení, vyhledávání (substring + regex grep), vytváření, editace a mazání souborů ve workspace
+│   ├── repo_indexer_toolset.py   # Indexování externích Git repozitářů (struktura, AST mapa, architektura, commit/tag cache -> SQLite paměť)
+│   ├── git_toolset.py            # Strukturované git operace s ochranou chráněných větví
 │   ├── shell_toolset.py          # Spouštění terminálových příkazů ve workspace (pytest, git, pip, server)
 │   ├── task_toolset.py           # Strukturované plánování víceúrovňových úkolů (uloženo v .agent_plan.json)
 │   ├── browser_toolset.py        # Headless Playwright Chromium (otevření stránky, HTML, kontrola chyb, interakce, screenshot)
@@ -26,7 +29,10 @@ Samostatná větev obsahující **pouze definice a nástroje sdíleného Pydanti
 │   ├── docker_toolset.py         # Volitelná správa Docker/Compose kontejnerů přes Docker socket (ENABLE_DOCKER_ACCESS)
 │   └── github_mcp.py             # Napojení na GitHub MCP server (PydanticAI v1 i v2)
 ├── tests/
-│   └── test_agent_toolsets.py    # Unit testy
+│   ├── test_agent_toolsets.py    # Unit testy jádrových toolsetů
+│   ├── test_gql_auth.py          # Unit testy GQL_AUTO_AUTH
+│   ├── test_repo_indexer.py      # Unit testy index_repositories a commit/tag skip logiky
+│   └── test_observability.py     # Unit testy observability konfigurace
 ├── requirements.txt              # Závislosti agenta
 └── .env.example                  # Šablona proměnných prostředí
 ```
@@ -51,16 +57,27 @@ Samostatná větev obsahující **pouze definice a nástroje sdíleného Pydanti
 - Přihlášení probíhá primárně rychle přes HTTP (`aiohttp`), s volitelným fallbackem přes headless Playwright Chromium.
 - Token se ukládá pouze do **RAM paměti procesu** (nikoli do SQLite paměti ani do LLM promptu) a při vypršení (`exp`) nebo odpovědi `401`/`Unauthorized` se automaticky obnoví a dotaz zopakuje.
 
-## Perzistentní dlouhodobá paměť (SQLite + FTS5)
+## Perzistentní dlouhodobá paměť (SQLite + FTS5) & `index_repositories`
 
 `toolsets/memory_toolset.py` ukládá dlouhodobé poznatky agenta (konvence projektu, rozhodnutí, odhalené vazby ve schématu, preference) do lokální SQLite databáze (`memory.db`) s full-text vyhledáváním FTS5 a automatickým oddělením podle `SUBGRAPH_NAME` (`subgraph:<name>` + `global`):
 
 - `memory_remember` – uloží nebo aktualizuje (upsert podle `key`) poznatek; automaticky blokuje ukládání tajných údajů (JWT, API klíče, GitHub tokeny, privátní klíče),
 - `memory_recall` – full-textové vyhledávání nad uloženou pamětí,
 - `memory_list` – přehled připnutých i nedávných záznamů,
-- `memory_forget` – smazání zastaralého záznamu podle ID nebo klíče.
+- `memory_forget` – smazání zastaralého záznamu podle ID nebo klíče,
+- `index_repositories` (`toolsets/repo_indexer_toolset.py`) – projde seznam Git URL (přes mělký `git clone --depth 1` nebo GitHub tarball fallback, u privátních rep využije `GITHUB_TOKEN`), provede statickou analýzu (strom adresářů, AST moduly/třídy/funkce, `README.md`, `pyproject.toml`, `docker-compose.yml`) i LLM syntézu architektury a řešení, a uloží výsledek do paměti (`repo.<owner>.<name>.overview` včetně revize – větev, commit SHA a tag, `repo.<owner>.<name>.structure` + připnutý rozcestník `repos.catalog`).
+- **Automatická startup synchronizace (`AUTO_INDEX_REPOS=true`)**: při startu agent načte blok `<!-- auto-index-repos:start -->` v `instructions.md`, u každého repozitáře přes rychlé `git ls-remote` porovná aktuální vzdálený commit SHA a tag s hodnotou v paměti a **nezměněná repa přeskočí bez klonování ani volání LLM** (v `--web` režimu běží synchronizace na pozadí, takže Web UI naběhne okamžitě).
 
 Připnuté (`pinned=True`) a nejnovější záznamy se automaticky vkládají do kontextu agenta přes dynamické `@agent.instructions` (limit řídí `MEMORY_PROMPT_MAX_CHARS`). V Docker Compose je databáze uložena v perzistentním volume `agent_memory:/data/memory`, takže přežije restart i rebuild kontejneru a nezanáší `/workspace`.
+
+## Observability (Arize Phoenix / OpenTelemetry / Logfire)
+
+`observability.py` zapíná nativní OpenTelemetry instrumentaci PydanticAI (`Agent.instrument_all()`), takže u každého dotazu vidíš kompletní strom běhu, LLM požadavky, spotřebu tokenů i jednotlivé tool cally včetně argumentů, výsledků a latencí:
+
+- **Arize Phoenix (výchozí v `docker-compose.yml`):** spouští se automaticky jako lokální kontejner `gql-ai-agent-phoenix` s webovým UI na **http://localhost:6006** (tracy se ukládají do perzistentního volume `phoenix_data` a projekt je označený `OBSERVABILITY_PROJECT_NAME=gql-ai-agent`). Data nikam neodcházejí z tvého počítače.
+- **Pydantic Logfire:** stačí v `.env` doplnit `LOGFIRE_TOKEN`.
+- **Libovolný OTLP backend (Jaeger, Langfuse, Grafana Tempo):** stačí nastavit `OTEL_EXPORTER_OTLP_ENDPOINT` (a případně `OTEL_EXPORTER_OTLP_HEADERS`).
+- **Konzole:** `OBSERVABILITY_CONSOLE=true` nebo `--observability-console` vypisuje spany přímo do stdout / `docker logs`.
 
 ## Správa Docker kontejnerů (`ENABLE_DOCKER_ACCESS`)
 
@@ -103,7 +120,7 @@ cp .env.example .env
 | `GQL_AUTH_PASSWORD` | Ne | *(autodetekce)* | Volitelné heslo pro auto-login. Prázdné = vyčte se z `docker-compose.yml` (`ADMIN_DEFAULT_PASSWORD`) nebo výchozí dev heslo. |
 | `SUBGRAPH_NAME` | Ne | *(autodetekce)* | Volitelný název cílového subgrafu. Když zůstane prázdný, zjistí se automaticky z `pyproject.toml`, názvu složky workspace, nebo použije výchozí `gql_evolution`. |
 | `PROJECT_REPO_URL` | Ne | *(prázdné)* | Volitelný odkaz na Git repozitář cílového projektu (např. `https://github.com/org/muj-gql-projekt.git`). Předává se agentovi do běhového kontextu (včetně `owner/repo` pro GitHub MCP). |
-| `GITHUB_TOKEN` | Ne | *(prázdné)* | GitHub Personal Access Token. Při vyplnění se automaticky aktivuje GitHub MCP server; prázdné = MCP vypnuto. |
+| `GITHUB_TOKEN` | Ne | *(prázdné)* | GitHub Personal Access Token. Při vyplnění se automaticky aktivuje GitHub MCP server a přístup k privátním repozitářům v `index_repositories`; prázdné = MCP vypnuto. |
 | `GITHUB_MCP_URL` | Ne | `https://api.githubcopilot.com/mcp/` | URL vzdáleného GitHub MCP serveru. |
 | `GITHUB_MCP_TOOLSETS` | Ne | `repos,issues,pull_requests` | Čárkou oddělený seznam povolených MCP sad nástrojů. |
 | `GITHUB_MCP_READONLY` | Ne | `true` | `true` = bezpečný read-only režim pro GitHub MCP; `false` = povolí i zápisové nástroje. |
@@ -113,12 +130,23 @@ cp .env.example .env
 | `MEMORY_DIR` | Ne | `.agent_memory` | Adresář pro `memory.db` při lokálním běhu (v Dockeru se mapuje na `/data/memory`). |
 | `MEMORY_READONLY` | Ne | `false` | `true` = agent může paměť pouze číst a vyhledávat, bez zápisu/mazání. |
 | `MEMORY_PROMPT_MAX_CHARS` | Ne | `3000` | Maximální délka souhrnu paměti automaticky vkládaného do instrukcí agenta (`0` = vypnout auto-injekci). |
+| `AUTO_INDEX_REPOS` | Ne | `true` | `true` = při spuštění automaticky zkontroluje repozitáře z `instructions.md` podle vzdáleného commitu/tagu a zaindexuje nové nebo změněné; `false` = vypnuto. |
+| `ENABLE_OBSERVABILITY` | Ne | `true` | `true` = zapnutá OpenTelemetry instrumentace PydanticAI (pokud je nastaven OTLP/Phoenix, Logfire nebo console); `false` = vypnuto. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Ne | *(Docker: `http://phoenix:6006/v1/traces`)* | OTLP/HTTP endpoint pro export traců (v Docker Compose míří automaticky na lokální Phoenix). |
+| `OTEL_EXPORTER_OTLP_HEADERS` | Ne | *(prázdné)* | Volitelné HTTP hlavičky pro OTLP export (`key=value,key2=value2`). |
+| `LOGFIRE_TOKEN` | Ne | *(prázdné)* | Volitelný token pro Pydantic Logfire. |
+| `OBSERVABILITY_PROJECT_NAME` | Ne | `gql-ai-agent` | Název projektu ve Phoenixu (`openinference.project.name`). |
+| `OBSERVABILITY_INCLUDE_CONTENT` | Ne | `true` | `true` = ukládá i obsah promptů, odpovědí a argumentů toolů; `false` = jen metadata, časy a tokeny. |
+| `OBSERVABILITY_CONSOLE` | Ne | `false` | `true` = vypisuje spany i přímo do konzole / `docker logs`. |
 | `ENABLE_DOCKER_ACCESS` | Ne | `false` | `true` = povolí agentovi nástroje pro spouštění, restart a rebuild Docker/Compose kontejnerů přes Docker socket. |
 | `DOCKER_COMPOSE_PROJECT` | Ne | *(prázdné)* | Volitelný výchozí název Docker Compose projektu (`-p`) pro `docker_compose_*` nástroje. |
 | `DOCKER_GID` | Ne | `0` | *(Docker Compose)* GID skupiny `/var/run/docker.sock` na hostiteli (`0` na macOS Docker Desktop; na Linuxu `stat -c '%g' /var/run/docker.sock`). |
 | `ENABLE_BROWSER` | Ne | `true` | `true` = aktivní headless Playwright Chromium toolset; `false` = vypnuto. |
 | `WORKSPACE_HOST_DIR` | Ne | `.` | Cesta na hostitelském počítači, která se v Dockeru připojí jako `/workspace` (např. `../muj-gql-projekt`). |
 | `AGENT_PORT` | Ne | `7932` | Port na hostiteli pro webové AI rozhraní. Pokud je `7932` obsazený jiným kontejnerem, změň např. na `7933`. |
+| `PHOENIX_PORT` | Ne | `6006` | *(Docker Compose)* Port na hostiteli pro webové rozhraní Arize Phoenix (`http://localhost:6006`). |
+| `PHOENIX_GRPC_PORT` | Ne | `4317` | *(Docker Compose)* OTLP/gRPC port Phoenixu na hostiteli. |
+| `PHOENIX_ENABLE_AUTH` | Ne | `false` | *(Docker Compose)* `false` = lokální Phoenix bez přihlášení; `true` = vyžaduje autentizaci. |
 
 ### Příklad `.env` pro Google Gemini + lokální `gql_evolution` stack v Dockeru
 
@@ -147,11 +175,17 @@ ENABLE_MEMORY=true
 MEMORY_DIR=.agent_memory
 MEMORY_READONLY=false
 MEMORY_PROMPT_MAX_CHARS=3000
+AUTO_INDEX_REPOS=true
+ENABLE_OBSERVABILITY=true
+OBSERVABILITY_PROJECT_NAME=gql-ai-agent
+OBSERVABILITY_INCLUDE_CONTENT=true
+OBSERVABILITY_CONSOLE=false
 ENABLE_DOCKER_ACCESS=false
 DOCKER_COMPOSE_PROJECT=
 DOCKER_GID=0
 ENABLE_BROWSER=true
 AGENT_PORT=7933
+PHOENIX_PORT=6006
 WORKSPACE_HOST_DIR=../muj-gql-projekt
 ```
 
@@ -165,14 +199,16 @@ WORKSPACE_HOST_DIR=../muj-gql-projekt
 
 ---
 
-## Spuštění v Dockeru (AI Web Interface)
+## Spuštění v Dockeru (AI Web Interface + Phoenix Observability)
 
 1. Připrav soubor `.env` podle sekce výše.
-2. Sestav a spusť kontejner (součástí imagu je i předinstalovaný Playwright Chromium a Docker CLI):
+2. Sestav a spusť kontejnery (agent + Arize Phoenix):
    ```bash
    docker compose up -d --build
    ```
-3. Otevři webové AI rozhraní v prohlížeči na **http://localhost:7932** (nebo na portu nastaveném v `AGENT_PORT`, např. `http://localhost:7933`).
+3. Otevři:
+   - **Web AI rozhraní:** **http://localhost:7932** (nebo port v `AGENT_PORT`, např. `http://localhost:7933`)
+   - **Arize Phoenix Observability:** **http://localhost:6006** (projekt `gql-ai-agent`)
 4. Logy zkontroluješ příkazem:
    ```bash
    docker logs -f gql-ai-agent
@@ -212,6 +248,13 @@ python main.py --env-file .env --workspace /cesta/k/repozitaru-tymu
 python main.py --env-file .env --workspace /cesta/k/repozitaru-tymu --web
 ```
 
+### Dávkové zaindexování seznamu repozitářů do paměti
+```bash
+python main.py --env-file .env --ingest-repos https://github.com/hrbolek/gql_evolution https://github.com/hrbolek/uoishelpers
+# nebo ze souboru (jeden odkaz na řádek); přidej --force-ingest pro vynucené přegenerování:
+python main.py --env-file .env --ingest-repos repos.txt
+```
+
 ### Volitelné přepínače
 - `--project-repo-url URL` – odkaz na Git repozitář cílového projektu (přepíše `PROJECT_REPO_URL`)
 - `--instructions cesta/k/instrukcim.md` – vlastní soubor se systémovým promptem
@@ -219,6 +262,11 @@ python main.py --env-file .env --workspace /cesta/k/repozitaru-tymu --web
 - `--memory-dir cesta/ke/slozce` – vlastní adresář pro SQLite soubor `memory.db`
 - `--memory-readonly` – zakáže ukládání a mazání v perzistentní paměti (jen čtení)
 - `--disable-memory` – vypne perzistentní dlouhodobou paměť
+- `--ingest-repos URL_OR_FILE [...]` – jednorázově projde zadané Git repozitáře (nebo soubor se seznamem odkazů), uloží jejich strukturu a architekturu do SQLite paměti a ukončí se
+- `--force-ingest` – v režimu `--ingest-repos` vynutí re-indexaci i když se commit SHA a tag nezměnily
+- `--disable-auto-index-repos` – vypne automatickou kontrolu a indexaci repozitářů z `instructions.md` při spuštění
+- `--disable-observability` – vypne OpenTelemetry / Phoenix / Logfire instrumentaci
+- `--observability-console` – vypisuje OpenTelemetry spany také do stdout
 - `--enable-docker-access` / `--disable-docker-access` – zapne nebo vypne nástroje pro správu Docker kontejnerů
 - `--gql-auto-auth` / `--disable-gql-auto-auth` – zapne nebo vypne automatické získávání a obnovu GQL JWT tokenu
 - `--disable-browser` – vypne headless Playwright prohlížeč
