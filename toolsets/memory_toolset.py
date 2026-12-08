@@ -550,7 +550,7 @@ class SQLiteMemoryStore:
 
         header = (
             f"## Perzistentní paměť (`{subgraph_name}` + `global`)\n"
-            "Živý kód a GQL introspekce mají vždy přednost; zastaralé záznamy uprav nebo smaž.\n"
+            "Řiď se těmito zkušenostmi a při řešení problémů hledej přes memory_recall; nové příčiny chyb a řešení ukládej přes memory_remember (při rozporu s živým kódem záznam aktualizuj nebo smaž).\n"
         )
 
         lines: list[str] = [header]
