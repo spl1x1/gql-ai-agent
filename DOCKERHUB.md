@@ -86,6 +86,8 @@ docker compose up -d
 | `AI_MODEL` | **Ano** | – | Název modelu (např. `gemini-2.5-flash`, `gpt-4o-mini`). |
 | `AI_BASE_URL` | **Ano** | – | Base URL OpenAI-compatible API (např. `https://generativelanguage.googleapis.com/v1beta/openai/` nebo `https://api.openai.com/v1`). |
 | `AI_API_KEY` | **Ano** | – | API klíč ke zvolenému LLM providerovi. |
+| `AI_MODELS` | Ne | *(prázdné)* | Další LLM modely pro přepínač ve Web UI (`auto` načte z `GET {AI_BASE_URL}/models`, nebo čárkou oddělený seznam `gpt-5.4,gpt-6-luna`). |
+| `AI_MODELS_JSON` | Ne | *(prázdné)* | JSON pole nebo cesta k `.json` souboru pro kombinaci více různých LLM providerů/endpointů. |
 | `GQL_ENDPOINT` | Ne | `http://localhost:33008/gql` | URL GraphQL subgrafu (`hrbolek/gql_evolution`). Pro server běžící na hostiteli použij `http://host.docker.internal:33008/gql`. Prázdná hodnota = GQL toolset vypnut. |
 | `GQL_TOKEN` | Ne | *(prázdné)* | Volitelný statický JWT token (**bez** prefixu `Bearer `). Pokud zůstane prázdný a `GQL_AUTO_AUTH=true`, získá se automaticky. |
 | `GQL_AUTO_AUTH` | Ne | `true` | `true` = lazy automatické přihlášení a obnova JWT tokenu v RAM (z `.env` nebo `docker-compose.yml` ve `/workspace`). |

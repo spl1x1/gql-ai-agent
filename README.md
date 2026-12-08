@@ -14,6 +14,7 @@ Samostatná větev obsahující **pouze definice a nástroje sdíleného Pydanti
 │   └── docker-ai-agent.yml       # Automatický build, push na spl1x/gql-ai-agent a sync DOCKERHUB.md
 ├── main.py                       # Vstupní bod (CLI, --ingest-repos, startup auto-index, observability i --web UI)
 ├── context.py                    # AgentContext, autodetekce subgrafu a GraphQL executor (HTTP + auto-auth / in-process)
+├── models_config.py              # Konfigurace více LLM modelů (AI_MODELS, auto-discovery /models, AI_MODELS_JSON)
 ├── observability.py              # OpenTelemetry / Arize Phoenix / Pydantic Logfire instrumentace pro PydanticAI
 ├── instructions.md               # Systémové instrukce agenta + výchozí seznam repozitářů pro startup indexaci
 ├── toolsets/
@@ -32,7 +33,8 @@ Samostatná větev obsahující **pouze definice a nástroje sdíleného Pydanti
 │   ├── test_agent_toolsets.py    # Unit testy jádrových toolsetů
 │   ├── test_gql_auth.py          # Unit testy GQL_AUTO_AUTH
 │   ├── test_repo_indexer.py      # Unit testy index_repositories a commit/tag skip logiky
-│   └── test_observability.py     # Unit testy observability konfigurace
+│   ├── test_observability.py     # Unit testy observability konfigurace
+│   └── test_models_config.py     # Unit testy multi-LLM konfigurace
 ├── requirements.txt              # Závislosti agenta
 └── .env.example                  # Šablona proměnných prostředí
 ```
@@ -112,6 +114,8 @@ cp .env.example .env
 | `AI_MODEL` | Ano | `gpt-4o-mini` | Název modelu na zvoleném OpenAI-compatible API (např. `gemini-2.5-flash`, `gpt-4o-mini`). |
 | `AI_BASE_URL` | Ano | `https://api.openai.com/v1` | Base URL OpenAI-compatible endpointu (pro Google Gemini: `https://generativelanguage.googleapis.com/v1beta/openai/`). |
 | `AI_API_KEY` | Ano | – | API klíč k modelu. |
+| `AI_MODELS` | Ne | *(prázdné)* | Další modely do přepínače ve Web UI: `auto` (načte chat modely z `GET {AI_BASE_URL}/models`) nebo seznam `gpt-5.4,gpt-5.4-mini,gpt-6-luna` (volitelně `Label=model_id`). |
+| `AI_MODELS_JSON` | Ne | *(prázdné)* | JSON pole (nebo cesta k `.json` souboru) pro modely z více různých providerů/endpointů (`model`, `label`, `base_url`, `api_key` / `api_key_env`). |
 | `GQL_ENDPOINT` | Ne | `http://localhost:33008/gql` | URL GraphQL endpointu. **V Dockeru** proti serveru běžícímu na hostiteli použij `http://host.docker.internal:33008/gql`. Nech prázdné, pokud nechceš GQL připojovat. |
 | `GQL_TOKEN` | Ne | *(prázdné)* | Volitelný statický JWT token pro autorizaci proti GraphQL serveru (**bez** prefixu `Bearer `). Když zůstane prázdný a `GQL_AUTO_AUTH=true`, získá se automaticky. |
 | `GQL_AUTO_AUTH` | Ne | `true` | `true` = agent si JWT token sám lazy získá a uloží v RAM (s automatickou obnovou při expiraci / `401`); `false` = používá se jen statický `GQL_TOKEN`. |
@@ -256,6 +260,9 @@ python main.py --env-file .env --ingest-repos repos.txt
 ```
 
 ### Volitelné přepínače
+- `--model NAME` – hlavní LLM model (přepíše `AI_MODEL`)
+- `--models SPEC` – další modely do Web UI přepínače: `auto` nebo čárkou oddělený seznam (přepíše `AI_MODELS`)
+- `--models-json JSON_OR_FILE` – JSON pole nebo soubor s definicí více LLM providerů (přepíše `AI_MODELS_JSON`)
 - `--project-repo-url URL` – odkaz na Git repozitář cílového projektu (přepíše `PROJECT_REPO_URL`)
 - `--instructions cesta/k/instrukcim.md` – vlastní soubor se systémovým promptem
 - `--workspace-readonly` – zakáže editaci, vytváření a mazání souborů (i ukládání screenshotů)

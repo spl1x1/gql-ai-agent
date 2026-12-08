@@ -20,6 +20,7 @@ from context import (
     is_running_in_docker,
     parse_github_repo_slug,
 )
+from models_config import build_chat_models, resolve_model_specs
 from observability import (
     DEFAULT_OBSERVABILITY_PROJECT_NAME,
     DEFAULT_OBSERVABILITY_SERVICE_NAME,
@@ -62,6 +63,24 @@ def parse_args() -> argparse.Namespace:
         "--env-file",
         type=Path,
         help="Path to .env file.",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Primary LLM model name (overrides AI_MODEL).",
+    )
+    parser.add_argument(
+        "--models",
+        type=str,
+        default=None,
+        help="Additional LLM models for Web UI selector: 'auto' or comma-separated list (overrides AI_MODELS).",
+    )
+    parser.add_argument(
+        "--models-json",
+        type=str,
+        default=None,
+        help="Inline JSON array or path to JSON file defining additional LLM models/providers (overrides AI_MODELS_JSON).",
     )
     parser.add_argument(
         "--workspace",
@@ -213,6 +232,12 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
         if default_env.exists():
             load_dotenv(default_env)
 
+    ai_model = (args.model or os.getenv("AI_MODEL") or "").strip() or None
+    ai_models = (args.models if args.models is not None else os.getenv("AI_MODELS") or "").strip() or None
+    ai_models_json = (
+        args.models_json if args.models_json is not None else os.getenv("AI_MODELS_JSON") or ""
+    ).strip() or None
+
     workspace_raw = args.workspace or os.getenv("WORKSPACE_DIR") or "."
     workspace_dir = Path(workspace_raw).resolve()
     subgraph_name = detect_subgraph_name(workspace_dir, os.getenv("SUBGRAPH_NAME"))
@@ -305,7 +330,9 @@ def load_configuration(args: argparse.Namespace) -> dict[str, Any]:
     gql_auth_password = (os.getenv("GQL_AUTH_PASSWORD") or "").strip() or None
 
     return {
-        "AI_MODEL": os.getenv("AI_MODEL"),
+        "AI_MODEL": ai_model,
+        "AI_MODELS": ai_models,
+        "AI_MODELS_JSON": ai_models_json,
         "AI_BASE_URL": os.getenv("AI_BASE_URL"),
         "AI_API_KEY": os.getenv("AI_API_KEY"),
         "SUBGRAPH_NAME": subgraph_name,
@@ -356,15 +383,22 @@ def load_instructions(instructions_file: Path) -> str:
     return instructions_file.read_text(encoding="utf-8").strip()
 
 
-def create_agent(config: dict[str, Any]) -> Agent[AgentContext]:
-    provider = OpenAIProvider(
-        base_url=config["AI_BASE_URL"],
-        api_key=config["AI_API_KEY"],
-    )
-    model = OpenAIChatModel(
-        config["AI_MODEL"],
-        provider=provider,
-    )
+def create_agent(
+    config: dict[str, Any],
+    *,
+    primary_model: OpenAIChatModel | None = None,
+) -> Agent[AgentContext]:
+    if primary_model is None:
+        provider = OpenAIProvider(
+            base_url=config["AI_BASE_URL"],
+            api_key=config["AI_API_KEY"],
+        )
+        model = OpenAIChatModel(
+            config["AI_MODEL"],
+            provider=provider,
+        )
+    else:
+        model = primary_model
 
     allow_write = not config["WORKSPACE_READONLY"]
     toolsets: list[Any] = [create_repo_toolset(allow_write=allow_write)]
@@ -536,6 +570,15 @@ def main() -> None:
         include_content=config["OBSERVABILITY_INCLUDE_CONTENT"],
     )
 
+    model_specs = resolve_model_specs(
+        primary_model=config["AI_MODEL"],
+        base_url=config["AI_BASE_URL"],
+        api_key=config["AI_API_KEY"],
+        ai_models=config["AI_MODELS"],
+        ai_models_json=config["AI_MODELS_JSON"],
+    )
+    primary_model, web_models = build_chat_models(model_specs)
+
     gql_enabled = bool(config["ENABLE_GQL"] and config["GQL_ENDPOINT"])
     token_manager = (
         GQLTokenManager(
@@ -575,7 +618,7 @@ def main() -> None:
     if token_manager is not None:
         token_manager.set_on_token_updated(lambda tok: setattr(deps, "authorization_token", tok))
 
-    agent = create_agent(config)
+    agent = create_agent(config, primary_model=primary_model)
     instructions_text = load_instructions(config["INSTRUCTIONS_FILE"])
     startup_repos = extract_repo_urls_from_instructions(instructions_text)
     auto_index_enabled = bool(
@@ -591,6 +634,9 @@ def main() -> None:
 
     print("Shared PydanticAI Agent")
     print(f"AI model:     {config['AI_MODEL']}")
+    if len(model_specs) > 1:
+        names_preview = ", ".join(s.model_name for s in model_specs)
+        print(f"AI models:    {len(model_specs)} available ({names_preview})")
     print(f"AI endpoint:  {config['AI_BASE_URL']}")
     print(f"Workspace:    {config['WORKSPACE_DIR']} ({workspace_mode})")
     print(f"Subgraph:     {config['SUBGRAPH_NAME']}")
@@ -644,7 +690,7 @@ def main() -> None:
                 )
                 auto_index_thread.start()
 
-            app = agent.to_web(deps=deps, allowed_hosts=["*"])
+            app = agent.to_web(models=web_models, deps=deps, allowed_hosts=["*"])
             print(f"Web UI:       http://localhost:{args.port}", flush=True)
             uvicorn.run(app, host=args.host, port=args.port)
         else:
